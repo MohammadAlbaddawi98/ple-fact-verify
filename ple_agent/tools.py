@@ -424,6 +424,11 @@ class ToolExecutor:
             for k, v in fps.items()
             if isinstance(v, list) and len(v) == 2
         }
+        self.state.baseline_truncated = bool(data.get("fingerprints_truncated"))
+        try:
+          self.state.baseline_started_ns = int(data.get("preflight_started_ns") or 0)
+        except (TypeError, ValueError):
+          self.state.baseline_started_ns = 0
         self._preflight_captured = True
       pkgs = ", ".join(sorted((data.get("packages") or {}).keys())) or "(none)"
       cli = ", ".join(sorted((data.get("cli_tools") or {}).keys())) or "(none)"
@@ -449,7 +454,10 @@ class ToolExecutor:
       return []
     try:
       cmd = audit.build_discover_command(
-          self.session.workdir, self.state.baseline_files
+          self.session.workdir,
+          self.state.baseline_files,
+          truncated=self.state.baseline_truncated,
+          started_ns=self.state.baseline_started_ns,
       )
       res = await self.session.exec(cmd, timeout_sec=20)
       if res.get("exit_code") != 0:
@@ -581,13 +589,17 @@ class ToolExecutor:
       snapshot_id: str | None = None,
       remove_extra_paths: list[str] | None = None,
   ) -> str:
-    target = snapshot_id or (
+    clean_sid = str(snapshot_id).strip() if snapshot_id is not None else ""
+    target = clean_sid or (
         self.state.best_snapshot.snapshot_id if self.state.best_snapshot else ""
     )
     if not target:
       return "error: no snapshot available to roll back to"
+    resolved_extras = [
+        self.resolve_path(str(p)) for p in (remove_extra_paths or []) if p
+    ]
     cmd = audit.build_rollback_command(
-        self.state.scratch_dir, target, remove_extra_paths=remove_extra_paths
+        self.state.scratch_dir, target, remove_extra_paths=resolved_extras
     )
     res = await self.session.exec(cmd, timeout_sec=30)
     if res.get("exit_code") != 0:
@@ -755,12 +767,21 @@ class ToolExecutor:
       )
       return f"Invalidated facts: {', '.join(affected) or '(none)'}"
     if name == "snapshot_deliverables":
+      raw_snap_paths = args.get("paths")
+      if isinstance(raw_snap_paths, str) and raw_snap_paths.strip():
+        snap_paths: list[str] | None = [raw_snap_paths.strip()]
+      elif isinstance(raw_snap_paths, list):
+        snap_paths = [str(p) for p in raw_snap_paths if p]
+      else:
+        snap_paths = None
       return await self.take_snapshot(
           str(args.get("label") or "checkpoint"),
-          args.get("paths") if isinstance(args.get("paths"), list) else None,
+          snap_paths,
       )
     if name == "rollback_deliverables":
-      return await self.rollback_snapshot(args.get("snapshot_id"))
+      raw_sid = args.get("snapshot_id")
+      sid = str(raw_sid).strip() or None if raw_sid is not None else None
+      return await self.rollback_snapshot(sid)
     return f"error: unknown tool `{name}`"
 
   async def _call_mcp(

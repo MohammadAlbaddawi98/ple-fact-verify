@@ -10,6 +10,7 @@ Supports three matched experimental modes controlled via `HARNESS_MODE`:
 from __future__ import annotations
 
 import dataclasses
+import json
 import re
 from typing import Any
 
@@ -129,6 +130,38 @@ def should_trigger_repair(
   if assessment.minor_count > 0:
     return False, "only minor findings; stopping to preserve passing hard gates"
   return False, "no actionable defects"
+
+
+def _shrink_executed_tool_calls(msg: dict[str, Any], limit: int = 4000) -> bool:
+  """Compacts oversized executed tool_call JSON arguments while preserving signatures."""
+  calls = msg.get("tool_calls")
+  if not isinstance(calls, list):
+    return False
+  changed = False
+  for call in calls:
+    if not isinstance(call, dict):
+      continue
+    fn = call.get("function")
+    if not isinstance(fn, dict):
+      continue
+    raw_args = fn.get("arguments")
+    if not isinstance(raw_args, str) or len(raw_args) <= limit:
+      continue
+    compact: dict[str, Any] = {
+        "_compacted_arguments": True,
+        "original_chars": len(raw_args),
+    }
+    try:
+      parsed = json.loads(raw_args)
+      if isinstance(parsed, dict):
+        for keep_k in ("path", "tool", "req_id", "fact_id", "label"):
+          if keep_k in parsed and isinstance(parsed[keep_k], (str, int, float)):
+            compact[keep_k] = str(parsed[keep_k])[:200]
+    except ValueError:
+      pass
+    fn["arguments"] = json.dumps(compact, ensure_ascii=False)
+    changed = True
+  return changed
 
 
 class WorkflowRunner:
@@ -269,29 +302,43 @@ class WorkflowRunner:
     left = self.session.time_left()
     return left is None or left >= needed_sec
 
+  def _resolved_candidate_paths(self) -> set[str]:
+    return {
+        self.tools.resolve_path(p)
+        for p in self.state.candidate_deliverable_paths()
+        if p
+    }
+
   async def _guard_readonly_integrity(
       self,
       pre_hashes: dict[str, str] | None,
       pre_paths: set[str],
       phase_label: str,
+      snap: Any = None,
   ) -> None:
     """Restores deliverables and cleans stray files if a read-only phase mutated disk."""
-    snap = self.state.snapshots[-1] if self.state.snapshots else None
-    if snap is None or pre_hashes is None:
+    target_snap = snap or (self.state.snapshots[-1] if self.state.snapshots else None)
+    if target_snap is None or pre_hashes is None:
       return
     await self.tools.discover_modified_deliverables()
-    post_paths = set(self.state.candidate_deliverable_paths())
+    post_paths = self._resolved_candidate_paths()
     post_hashes = await self.tools.compute_deliverable_hashes()
     extra_discovered = post_paths - pre_paths
-    hash_changed = post_hashes is not None and post_hashes != pre_hashes
+    hash_changed = post_hashes is None or post_hashes != pre_hashes
     if not hash_changed and not extra_discovered:
       return
     extra_from_hashes = (
-        (set(post_hashes) - set(pre_hashes)) if post_hashes is not None else set()
+        {
+            self.tools.resolve_path(p)
+            for p in (set(post_hashes) - set(pre_hashes))
+            if p
+        }
+        if post_hashes is not None
+        else set()
     )
     extra_paths = sorted(extra_discovered | extra_from_hashes)
     rb = await self.tools.rollback_snapshot(
-        snap.snapshot_id, remove_extra_paths=extra_paths
+        target_snap.snapshot_id, remove_extra_paths=extra_paths
     )
     await self.session.log(
         f"{phase_label} READ-ONLY GUARD: restored mutated deliverables and"
@@ -310,6 +357,7 @@ class WorkflowRunner:
     # Snapshot baseline solver deliverables before any verification/repair edits.
     if self.state.candidate_deliverable_paths():
       await self.tools.take_snapshot("pre_verify_baseline")
+    last_accepted_snap = self.state.snapshots[-1] if self.state.snapshots else None
 
     # Step 1 (optional blind spec): extract hard gates BEFORE seeing solver output.
     blind_spec = ""
@@ -320,7 +368,7 @@ class WorkflowRunner:
         and self.config.blind_spec_first
         and self._has_time_for(self.finish_margin + 180.0)
     ):
-      pre_spec_paths = set(self.state.candidate_deliverable_paths())
+      pre_spec_paths = self._resolved_candidate_paths()
       pre_spec_hashes = await self.tools.compute_deliverable_hashes()
       spec_reserve = (
           self.finish_margin
@@ -358,7 +406,7 @@ class WorkflowRunner:
           update_final=False,
       )
       await self._guard_readonly_integrity(
-          pre_spec_hashes, pre_spec_paths, "BLIND_SPEC"
+          pre_spec_hashes, pre_spec_paths, "BLIND_SPEC", snap=last_accepted_snap
       )
       await self.session.log(f"blind spec extracted ({len(blind_spec)} chars)")
 
@@ -373,7 +421,7 @@ class WorkflowRunner:
           if self.total_budget is None
           else max(self.finish_margin, min(self.total_budget * 0.08, 900.0))
       )
-      pre_verify_paths = set(self.state.candidate_deliverable_paths())
+      pre_verify_paths = self._resolved_candidate_paths()
       pre_verify_hashes = await self.tools.compute_deliverable_hashes()
       review_prompt_parts = [f"## Task Instruction\n{self.session.instruction}"]
       if blind_spec:
@@ -412,7 +460,7 @@ class WorkflowRunner:
       # Guard read-only verifier integrity: if verifier altered deliverables or
       # created stray files via bash despite instructions, restore immediately.
       await self._guard_readonly_integrity(
-          pre_verify_hashes, pre_verify_paths, "VERIFIER"
+          pre_verify_hashes, pre_verify_paths, "VERIFIER", snap=last_accepted_snap
       )
 
       assessment = parse_verifier_verdict(verdict_text)
@@ -437,8 +485,8 @@ class WorkflowRunner:
 
       # Record pre-repair defect baseline so we can roll back on regression.
       pre_hard_defects = len(audit_report.get("hard_defects") or [])
-      pre_snap = self.state.best_snapshot
-      pre_paths = set(self.state.candidate_deliverable_paths())
+      pre_snap = last_accepted_snap or self.state.best_snapshot
+      pre_paths = self._resolved_candidate_paths()
 
       repair_msg = prompts.REPAIR_PROMPT_TEMPLATE.format(
           verdict=verdict_text or "(see deterministic export audit)",
@@ -458,14 +506,10 @@ class WorkflowRunner:
 
       # Automatic rollback guard: if repair regressed deterministic hard checks
       # (e.g., corrupted a file, dropped a deliverable, introduced formula errors),
-      # restore the best previous valid snapshot atomically, clean up newly
+      # restore the exact pre-repair snapshot atomically, clean up newly
       # created broken files, and restore pre-repair final_message!
       if pre_snap is not None and post_hard_defects > pre_hard_defects:
-        extra_created = [
-            p
-            for p in self.state.candidate_deliverable_paths()
-            if p not in pre_paths
-        ]
+        extra_created = sorted(self._resolved_candidate_paths() - pre_paths)
         rb_msg = await self.tools.rollback_snapshot(
             pre_snap.snapshot_id, remove_extra_paths=extra_created
         )
@@ -481,6 +525,7 @@ class WorkflowRunner:
       audit_report, audit_summary = post_audit, post_audit_summary
       if self.state.candidate_deliverable_paths():
         await self.tools.take_snapshot(f"post_repair_{round_idx + 1}")
+        last_accepted_snap = self.state.snapshots[-1]
 
     return summary
 
@@ -668,7 +713,7 @@ class WorkflowRunner:
         return True
 
     cut = len(messages) - 6
-    while cut > 3 and messages[cut].get("role") == "tool":
+    while cut > 2 and messages[cut].get("role") == "tool":
       cut -= 1
 
     short_forced = False
@@ -734,10 +779,10 @@ class WorkflowRunner:
           + [{"role": "user", "content": compacted_content}]
           + messages[cut:]
       )
-      if short_forced and self.client.estimate_tokens(candidate) >= before_est:
-        # Ensure aggressive short-conversation compaction strictly shrinks tokens.
+      if force and self.client.estimate_tokens(candidate) >= before_est:
+        # Ensure forced compaction strictly shrinks estimated prompt tokens.
         dropped_chars = sum(
-            len(str(m.get("content") or "")) + len(str(m.get("reasoning_content") or ""))
+            len(json.dumps({k: v for k, v in m.items() if k != "output_items"}))
             for m in dropped_slice
         )
         max_note_chars = max(300, dropped_chars // 2)
@@ -748,7 +793,7 @@ class WorkflowRunner:
               + [{"role": "user", "content": compacted_content}]
               + messages[cut:]
           )
-      if not short_forced or self.client.estimate_tokens(candidate) < before_est:
+      if not force or self.client.estimate_tokens(candidate) < before_est:
         messages[:] = candidate
         await self.session.log(
             f"compaction: replaced {cut - 2} messages with anchored notes"
@@ -762,17 +807,26 @@ class WorkflowRunner:
       return bool(cuts)
 
     # Final bounded emergency shrink for forced 400 overflow when no earlier
-    # turns can be dropped (e.g. <=4 messages with oversized assistant/user text
-    # or reasoning_content). Always shrinks strictly so 400 cannot loop forever.
+    # turns can be dropped. Pass 1 shrinks messages[2:] (reasoning_content,
+    # oversized executed tool_call arguments, and large text) WITHOUT touching
+    # the original task instruction messages[1]. Pass 2 shrinks messages[1]
+    # ONLY as a last resort if Pass 1 made zero reduction.
     shrunk = False
-    for m in messages[1:]:
+    for m in messages[2:]:
       rsn = m.get("reasoning_content")
       if isinstance(rsn, str) and len(rsn) > 400:
         m["reasoning_content"] = clip_text(rsn, 200)
         shrunk = True
+      if m.get("role") == "assistant" and _shrink_executed_tool_calls(m):
+        shrunk = True
       content = m.get("content")
       if isinstance(content, str) and len(content) > 4000 and id(m) not in unread:
         m["content"] = clip_text(content, max(2000, len(content) // 2))
+        shrunk = True
+    if not shrunk and len(messages) > 1:
+      content = messages[1].get("content")
+      if isinstance(content, str) and len(content) > 4000:
+        messages[1]["content"] = clip_text(content, max(2000, len(content) // 2))
         shrunk = True
     if shrunk:
       await self.session.log(

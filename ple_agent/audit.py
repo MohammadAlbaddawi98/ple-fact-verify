@@ -47,13 +47,15 @@ def _python_exec_cmd(script: str, payload_obj: dict[str, Any] | None = None, raw
 # Also captures baseline file fingerprints `(size, mtime_ns)` so newly created or
 # modified deliverables produced via `bash` scripts can be discovered automatically.
 _PREFLIGHT_PY = r"""
-import json, os, shutil, sys
+import json, os, shutil, sys, time
 
 workdir = sys.argv[1] if len(sys.argv) > 1 else os.getcwd()
 out = {
     "workdir": workdir,
     "entries": [],
     "file_fingerprints": {},
+    "fingerprints_truncated": False,
+    "preflight_started_ns": time.time_ns(),
     "python": sys.version.split()[0],
     "packages": {},
     "cli_tools": {},
@@ -72,7 +74,7 @@ for candidate in (workdir, "/app/output", "/filesystem"):
 
 seen_entries = 0
 max_entries = 80
-max_fingerprints = 2000
+max_fingerprints = 5000
 for root in roots:
     base_depth = root.rstrip("/").count("/")
     for dirpath, dirnames, filenames in os.walk(root):
@@ -96,6 +98,8 @@ for root in roots:
                 mtime_ns = 0
             if len(out["file_fingerprints"]) < max_fingerprints:
                 out["file_fingerprints"][full] = [size, mtime_ns]
+            else:
+                out["fingerprints_truncated"] = True
             if depth <= 3 and seen_entries < max_entries:
                 out["entries"].append(f"{full} ({size}B)")
                 seen_entries += 1
@@ -139,6 +143,8 @@ raw_b64 = sys.stdin.read().strip() if len(sys.argv) > 1 and sys.argv[1] == "-" e
 cfg = json.loads(base64.b64decode(raw_b64).decode("utf-8"))
 workdir = cfg.get("workdir") or os.getcwd()
 baseline = cfg.get("baseline") or {}
+truncated = bool(cfg.get("truncated"))
+started_ns = int(cfg.get("started_ns") or 0)
 
 SKIP_DIRS = {"__pycache__", "node_modules", ".git", ".venv", "venv"}
 roots = []
@@ -171,7 +177,13 @@ for root in roots:
             except OSError:
                 continue
             old = baseline.get(full)
-            if old is None or old != fp:
+            if old is None:
+                if truncated and started_ns > 0 and st.st_mtime_ns < started_ns - 500_000_000:
+                    continue
+                changed.append(full)
+                if len(changed) >= 100:
+                    break
+            elif old != fp:
                 changed.append(full)
                 if len(changed) >= 100:
                     break
@@ -302,8 +314,11 @@ def audit_xlsx(path, label):
     text_parts = []
     scanned_cells = 0
     max_cells = 200000
+    scan_capped = False
     try:
         for name in wb_f.sheetnames:
+            if scan_capped:
+                break
             ws_f, ws_v = wb_f[name], wb_v[name]
             hidden = getattr(ws_f, "sheet_state", "visible") != "visible"
             info["sheets"].append({"name": name, "rows": ws_f.max_row, "cols": ws_f.max_column, "hidden": hidden})
@@ -319,6 +334,7 @@ def audit_xlsx(path, label):
             ):
                 if scanned_cells >= max_cells:
                     add_warning(label, "XLSX_SCAN_CAPPED", f"Cell scan capped at {max_cells} cells")
+                    scan_capped = True
                     break
                 for c_idx, (vf, vv) in enumerate(
                     itertools.zip_longest(row_f or (), row_v or (), fillvalue=None),
@@ -367,13 +383,39 @@ def audit_xlsx(path, label):
                 except Exception:
                     pass
     # If every single formula in the workbook has None cache (even IF(..., "") ones),
-    # the workbook was never recalculated -> flag all of them as stale cache.
+    # check worksheet XML to distinguish LibreOffice/Excel recalculated blank strings
+    # (which carry t="str"/"inlineStr") from unrecalculated openpyxl formulas.
+    all_blank_if_unrecalc = False
+    if (
+        info["formula_cells"] > 0
+        and info["stale_formula_caches"] == 0
+        and info["blank_if_formulas"] == info["formula_cells"]
+    ):
+        all_blank_if_unrecalc = True
+        try:
+            with zipfile.ZipFile(path, "r") as zf:
+                sheet_xmls = [n for n in zf.namelist() if n.startswith("xl/worksheets/sheet") and n.endswith(".xml")]
+                xml_formulas = 0
+                xml_typed_str = 0
+                for sname in sheet_xmls:
+                    root = ET.fromstring(zf.read(sname))
+                    for c_el in root.iter():
+                        if not c_el.tag.endswith("}c") and c_el.tag != "c":
+                            continue
+                        has_f = any(ch.tag.endswith("}f") or ch.tag == "f" for ch in c_el)
+                        if has_f:
+                            xml_formulas += 1
+                            if c_el.attrib.get("t") in ("str", "inlineStr"):
+                                xml_typed_str += 1
+                if xml_formulas > 0 and xml_typed_str == xml_formulas:
+                    all_blank_if_unrecalc = False
+        except Exception:
+            pass
     if info["formula_cells"] > 0 and (
-        info["stale_formula_caches"] > 0
-        or info["blank_if_formulas"] == info["formula_cells"]
+        info["stale_formula_caches"] > 0 or all_blank_if_unrecalc
     ):
         stale_total = info["stale_formula_caches"] + (
-            info["blank_if_formulas"] if info["blank_if_formulas"] == info["formula_cells"] else 0
+            info["blank_if_formulas"] if all_blank_if_unrecalc else 0
         )
         add_defect(
             label,
@@ -444,7 +486,9 @@ def audit_pdf(path, label):
         add_defect(label, "CORRUPT_PDF", "Truncated PDF: missing %%EOF trailer")
         return info
     info["chars"] = len(text.strip())
-    if not parsed and info["pages"] == 0 and info["chars"] == 0:
+    if parsed and info["pages"] == 0:
+        add_defect(label, "EMPTY_PDF", "PDF contains 0 pages")
+    elif not parsed and info["pages"] == 0 and info["chars"] == 0:
         add_warning(label, "PDF_UNEXTRACTED", "Could not verify PDF text/pages (no pypdf/fitz/pdftotext installed)")
     elif info["pages"] > 0 and info["chars"] == 0:
         add_warning(label, "PDF_NO_TEXT", f"PDF has {info['pages']} page(s) but 0 extracted text characters")
@@ -476,6 +520,16 @@ def audit_docx(path, label):
             for tbl in doc.tables:
                 for row in tbl.rows:
                     parts.append(" | ".join(c.text.strip() for c in row.cells))
+            for sec in getattr(doc, "sections", ()):
+                for hf in (getattr(sec, "header", None), getattr(sec, "footer", None)):
+                    if hf is None:
+                        continue
+                    for p in getattr(hf, "paragraphs", ()):
+                        if p.text:
+                            parts.append(p.text)
+                    for tbl in getattr(hf, "tables", ()):
+                        for row in tbl.rows:
+                            parts.append(" | ".join(c.text.strip() for c in row.cells))
             info["paragraphs"] = len(doc.paragraphs)
             info["tables"] = len(doc.tables)
             text = "\n".join(parts)
@@ -488,9 +542,15 @@ def audit_docx(path, label):
     if not parsed:
         try:
             with zipfile.ZipFile(path, "r") as zf:
-                xml_bytes = zf.read("word/document.xml")
-            root = ET.fromstring(xml_bytes)
-            text = " ".join(t.strip() for t in root.itertext() if t and t.strip())
+                xml_parts = [zf.read("word/document.xml")]
+                for name in sorted(zf.namelist()):
+                    if name.startswith(("word/header", "word/footer")) and name.endswith(".xml"):
+                        xml_parts.append(zf.read(name))
+            chunks = []
+            for xml_bytes in xml_parts:
+                root = ET.fromstring(xml_bytes)
+                chunks.extend(t.strip() for t in root.itertext() if t and t.strip())
+            text = " ".join(chunks)
         except Exception as exc:
             add_defect(label, "CORRUPT_DOCX", f"Failed to read word/document.xml: {exc}")
             return info
@@ -602,7 +662,9 @@ def audit_dxf(path, label):
             fsize = fh.tell()
             fh.seek(max(0, fsize - 1024))
             tail = fh.read(1024).decode("utf-8", errors="replace")
-        if "SECTION" not in head:
+        if head.startswith("AutoCAD Binary DXF"):
+            info["note"] = "ezdxf not installed; binary DXF header verified"
+        elif "SECTION" not in head:
             add_defect(label, "INVALID_DXF", "Missing DXF SECTION marker")
         elif "EOF" not in tail:
             add_defect(label, "TRUNCATED_DXF", "Missing DXF EOF footer (file appears truncated)")
@@ -801,11 +863,21 @@ def build_preflight_command(workdir: str) -> str:
 
 
 def build_discover_command(
-    workdir: str, baseline: dict[str, list[int]]
+    workdir: str,
+    baseline: dict[str, list[int]],
+    *,
+    truncated: bool = False,
+    started_ns: int = 0,
 ) -> str:
   """Returns a safe bash command discovering newly created/modified deliverables."""
   return _python_exec_cmd(
-      _DISCOVER_PY, payload_obj={"workdir": workdir, "baseline": baseline}
+      _DISCOVER_PY,
+      payload_obj={
+          "workdir": workdir,
+          "baseline": baseline,
+          "truncated": truncated,
+          "started_ns": started_ns,
+      },
   )
 
 
@@ -894,7 +966,10 @@ seen = set()
 saved_dirs = []
 known_dir_files = []
 known_subdirs = []
-for p in cfg["paths"]:
+for raw_p in cfg["paths"]:
+    if not raw_p:
+        continue
+    p = os.path.abspath(raw_p)
     if os.path.islink(p):
         continue
     if os.path.isfile(p):
@@ -906,13 +981,14 @@ for p in cfg["paths"]:
         dir_subs = []
         dir_truncated = False
         for dp, dnames, fns in os.walk(p):
-            dnames[:] = sorted(d for d in dnames if not d.startswith(".") and d not in SKIP_DIRS)
+            dp_norm = os.path.abspath(dp)
+            dnames[:] = sorted(d for d in dnames if d not in SKIP_DIRS)
             for dn in dnames:
-                dir_subs.append(os.path.join(dp, dn))
+                dir_subs.append(os.path.abspath(os.path.join(dp_norm, dn)))
             for fn in sorted(fns):
-                if fn.startswith(".") or fn.endswith(".ple_restore_tmp"):
+                if fn.endswith(".ple_restore_tmp") or fn.startswith(".ple_tmp_"):
                     continue
-                full = os.path.join(dp, fn)
+                full = os.path.abspath(os.path.join(dp_norm, fn))
                 dir_files.append(full)
                 if not os.path.islink(full) and os.path.isfile(full) and full not in seen:
                     if len(targets) < MAX_SNAP_FILES:
@@ -967,7 +1043,7 @@ def build_rollback_command(
 ) -> str:
   """Atomically restores snapshotted deliverables and removes failed-repair extra files."""
   py = r"""
-import base64, json, os, shutil, sys
+import base64, json, os, shutil, stat, sys
 raw_b64 = sys.stdin.read().strip() if len(sys.argv) > 1 and sys.argv[1] == "-" else sys.argv[1]
 cfg = json.loads(base64.b64decode(raw_b64).decode("utf-8"))
 src_root = os.path.join(cfg["scratch_dir"], "snapshots", cfg["snapshot_id"])
@@ -978,21 +1054,50 @@ if not os.path.isfile(manifest):
 with open(manifest, "r", encoding="utf-8") as fh:
     manifest_data = json.loads(fh.read())
 saved = manifest_data.get("saved") or []
-saved_dirs = manifest_data.get("saved_dirs") or []
-known_files = set(manifest_data.get("known_dir_files") or [])
-known_subdirs = set(manifest_data.get("known_subdirs") or [])
+saved_dirs = [os.path.abspath(d) for d in (manifest_data.get("saved_dirs") or []) if d]
+known_files = {os.path.abspath(p) for p in (manifest_data.get("known_dir_files") or []) if p}
+known_subdirs = {os.path.abspath(p) for p in (manifest_data.get("known_subdirs") or []) if p}
+
+def _force_rm_err(func, path, _exc):
+    try:
+        os.chmod(path, stat.S_IRWXU)
+        func(path)
+    except OSError:
+        pass
+
+def _rmtree_force(path):
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=_force_rm_err)
+    else:
+        shutil.rmtree(path, onerror=_force_rm_err)
+
 saved_paths = set()
 restored = []
 for entry in saved:
-    p, blob = entry["path"], entry["blob"]
+    p = os.path.abspath(entry["path"])
+    blob = entry["blob"]
     saved_paths.add(p)
     src = os.path.join(src_root, blob)
     if os.path.isfile(src):
-        os.makedirs(os.path.dirname(p) or "/", exist_ok=True)
+        parent = os.path.dirname(p) or "/"
+        if os.path.lexists(parent) and not os.path.isdir(parent):
+            os.unlink(parent)
+        os.makedirs(parent, exist_ok=True)
+        # If target regular file was replaced with a directory, clear it first
+        # so atomic os.replace() never fails with IsADirectoryError/PermissionError.
+        if os.path.isdir(p) and not os.path.islink(p):
+            _rmtree_force(p)
         tmp = p + ".ple_restore_tmp"
         try:
             shutil.copy2(src, tmp)
-            os.replace(tmp, p)
+            try:
+                os.replace(tmp, p)
+            except PermissionError:
+                try:
+                    os.chmod(p, stat.S_IRWXU)
+                except OSError:
+                    pass
+                os.replace(tmp, p)
             restored.append(p)
         except Exception:
             try:
@@ -1005,13 +1110,16 @@ known_files |= saved_paths
 removed = []
 removed_set = set()
 def _remove_extra(path):
-    if not path or path in known_files or path in removed_set:
+    if not path:
         return
-    if os.path.islink(path) or os.path.isfile(path):
+    norm = os.path.abspath(path)
+    if norm in known_files or norm in removed_set:
+        return
+    if os.path.islink(norm) or os.path.isfile(norm):
         try:
-            os.unlink(path)
-            removed.append(path)
-            removed_set.add(path)
+            os.unlink(norm)
+            removed.append(norm)
+            removed_set.add(norm)
         except OSError:
             pass
 
@@ -1023,18 +1131,22 @@ for d in saved_dirs:
     if not os.path.isdir(d) or os.path.islink(d):
         continue
     for dp, _dnames, fns in os.walk(d, topdown=False):
-        rel_parts = os.path.relpath(dp, d).split(os.sep) if dp != d else []
-        if any(part.startswith(".") or part in SKIP_DIRS for part in rel_parts):
+        dp_norm = os.path.abspath(dp)
+        rel_parts = os.path.relpath(dp_norm, d).split(os.sep) if dp_norm != d else []
+        if any(part in SKIP_DIRS for part in rel_parts):
             continue
         for fn in sorted(fns):
-            if fn.startswith(".") or fn.endswith(".ple_restore_tmp"):
+            if fn.endswith(".ple_restore_tmp") or fn.startswith(".ple_tmp_"):
                 continue
-            _remove_extra(os.path.join(dp, fn))
-        if dp != d and dp not in known_subdirs:
+            _remove_extra(os.path.join(dp_norm, fn))
+        if dp_norm != d and dp_norm not in known_subdirs:
             try:
-                os.rmdir(dp)
+                os.rmdir(dp_norm)
             except OSError:
-                pass
+                # Only rmtree an unknown subdir if it contains no known files
+                prefix = dp_norm + os.sep
+                if not any(kf.startswith(prefix) for kf in known_files):
+                    _rmtree_force(dp_norm)
 print(json.dumps({"ok": True, "restored": restored, "removed": removed}))
 """
   return _python_exec_cmd(
@@ -1050,13 +1162,14 @@ print(json.dumps({"ok": True, "restored": restored, "removed": removed}))
 def build_hash_command(paths: list[str]) -> str:
   """Returns SHA-256 digests of regular files (expanding dirs) for read-only integrity checks."""
   py = r"""
-import base64, hashlib, json, os, sys
+import base64, hashlib, json, os, stat, sys
 raw_b64 = sys.stdin.read().strip() if len(sys.argv) > 1 and sys.argv[1] == "-" else sys.argv[1]
 cfg = json.loads(base64.b64decode(raw_b64).decode("utf-8"))
 SKIP_DIRS = {"__pycache__", "node_modules", ".git", ".venv", "venv"}
 MAX_HASH_BYTES = 95 * 1024 * 1024
 digests = {}
 def hash_one(p):
+    p = os.path.abspath(p)
     try:
         st = os.lstat(p)
     except OSError:
@@ -1065,29 +1178,40 @@ def hash_one(p):
     if os.path.islink(p):
         digests[p] = "SYMLINK:" + os.readlink(p)
         return
+    if not stat.S_ISREG(st.st_mode):
+        digests[p] = f"MODE:{oct(st.st_mode)}"
+        return
     if st.st_size > MAX_HASH_BYTES:
         digests[p] = f"LARGE:{st.st_size}:{st.st_mtime_ns}"
         return
-    h = hashlib.sha256()
-    with open(p, "rb") as fh:
-        while True:
-            chunk = fh.read(65536)
-            if not chunk:
-                break
-            h.update(chunk)
-    digests[p] = h.hexdigest()
-
-for p in cfg.get("paths") or []:
-    if os.path.isdir(p) and not os.path.islink(p):
-        for dp, dnames, fns in os.walk(p):
-            dnames[:] = sorted(d for d in dnames if not d.startswith(".") and d not in SKIP_DIRS)
-            for fn in sorted(fns):
-                if fn.startswith("."):
-                    continue
-                hash_one(os.path.join(dp, fn))
-                if len(digests) >= 200:
+    try:
+        h = hashlib.sha256()
+        with open(p, "rb") as fh:
+            while True:
+                chunk = fh.read(65536)
+                if not chunk:
                     break
-            if len(digests) >= 200:
+                h.update(chunk)
+        digests[p] = h.hexdigest()
+    except OSError as exc:
+        digests[p] = f"ERR:{type(exc).__name__}"
+
+for raw_p in cfg.get("paths") or []:
+    if not raw_p:
+        continue
+    p = os.path.abspath(raw_p)
+    if os.path.isdir(p) and not os.path.islink(p):
+        digests[p] = "DIR"
+        for dp, dnames, fns in os.walk(p):
+            dp_norm = os.path.abspath(dp)
+            dnames[:] = sorted(d for d in dnames if d not in SKIP_DIRS)
+            for fn in sorted(fns):
+                if fn.endswith(".ple_restore_tmp") or fn.startswith(".ple_tmp_"):
+                    continue
+                hash_one(os.path.join(dp_norm, fn))
+                if len(digests) >= 250:
+                    break
+            if len(digests) >= 250:
                 break
     else:
         hash_one(p)

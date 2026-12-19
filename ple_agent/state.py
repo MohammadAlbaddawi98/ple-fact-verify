@@ -100,7 +100,12 @@ class RequirementChecklist:
       status: str = "pending",
       notes: str = "",
   ) -> RequirementRecord:
-    req_id = _clean_str(req_id) or f"REQ-{len(self.items) + 1}"
+    req_id = _clean_str(req_id)
+    if not req_id:
+      n = len(self.items) + 1
+      while f"REQ-{n}" in self.items:
+        n += 1
+      req_id = f"REQ-{n}"
     norm_status = _clean_str(status).lower()
     rec = RequirementRecord(
         req_id=req_id,
@@ -160,9 +165,15 @@ class FactLedger:
       competing_readings: list[str] | None = None,
       dependents: list[str] | None = None,
   ) -> tuple[FactRecord, list[str]]:
-    """Records or updates a fact; if value changes, invalidates dependents."""
-    fact_id = _clean_str(fact_id) or f"F-{len(self.facts) + 1}"
+    """Records or updates a fact; if value or unit changes, invalidates dependents."""
+    fact_id = _clean_str(fact_id)
+    if not fact_id:
+      n = len(self.facts) + 1
+      while f"F-{n}" in self.facts:
+        n += 1
+      fact_id = f"F-{n}"
     new_value = _clean_str(value)
+    new_unit = _clean_str(unit)
     new_revision = _clean_str(revision)
     previous = self.facts.get(fact_id)
     invalidated: list[str] = []
@@ -177,13 +188,20 @@ class FactLedger:
           "new_revision": new_revision,
       })
       invalidated = self.invalidate_dependents(fact_id)
+    elif (
+        previous is not None
+        and previous.unit
+        and new_unit
+        and previous.unit.lower() != new_unit.lower()
+    ):
+      invalidated = self.invalidate_dependents(fact_id)
     prev_deps = list(previous.dependents) if previous else []
     new_deps = _clean_str_list(dependents)
     rec = FactRecord(
         fact_id=fact_id,
         key=_clean_str(key),
         value=new_value,
-        unit=_clean_str(unit),
+        unit=new_unit,
         source_locator=_clean_str(source_locator),
         revision=new_revision,
         authority=_clean_str(authority) or "working",
@@ -237,9 +255,26 @@ class FactLedger:
     return [f for f in self.facts.values() if f.stale]
 
   def superseded_entries(self) -> list[dict[str, str]]:
+    """Returns active superseded-value entries reconciled against each fact's latest value."""
     out: list[dict[str, str]] = []
-    for entries in self.superseded_values.values():
-      out.extend(entries)
+    seen: set[tuple[str, str]] = set()
+    for fid, entries in self.superseded_values.items():
+      cur = self.facts.get(fid)
+      cur_val = cur.value if cur is not None else None
+      cur_rev = cur.revision if cur is not None else None
+      for e in entries:
+        old_val = e.get("old_value", "")
+        if cur_val is not None and old_val == cur_val:
+          continue
+        dedup_key = (fid, old_val)
+        if dedup_key in seen:
+          continue
+        seen.add(dedup_key)
+        out.append({
+            **e,
+            "new_value": cur_val if cur_val is not None else e.get("new_value", ""),
+            "new_revision": cur_rev if cur_rev is not None else e.get("new_revision", ""),
+        })
     return out
 
   def render_compact(self, limit: int = 50) -> str:
@@ -518,6 +553,8 @@ class WorkspaceState:
     self.actions = ActionLedger()
     self.loop_detector = LoopDetector(repeat_limit=repeat_limit)
     self.baseline_files: dict[str, list[int]] = {}
+    self.baseline_truncated: bool = False
+    self.baseline_started_ns: int = 0
     self.modified_paths: list[str] = []
     self.discovered_paths: list[str] = []
     self.snapshots: list[SnapshotRecord] = []
