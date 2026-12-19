@@ -16,7 +16,7 @@ from typing import Any
 
 import taskbridge
 
-from ple_agent import prompts
+from ple_agent import experts, prompts
 from ple_agent.client import (
     UNREAD_KEEP,
     CutOff,
@@ -190,6 +190,7 @@ class WorkflowRunner:
     self.tools = ToolExecutor(
         session, config, self.state, finish_margin_sec=self.finish_margin
     )
+    self.active_experts: list[str] = []
 
   async def run(self) -> str:
     try:
@@ -203,6 +204,17 @@ class WorkflowRunner:
   async def _run_impl(self) -> str:
     mcp_section = await self.tools.connect_mcp()
     preflight = await self.tools.run_preflight()
+    if self.config.discipline_experts:
+      self.active_experts = experts.detect_active_experts(
+          self.session.instruction, preflight
+      )
+      self.state.active_experts = list(self.active_experts)
+      await self.session.log(
+          f"active discipline experts: {', '.join(self.active_experts)}"
+      )
+    else:
+      self.active_experts = []
+      self.state.active_experts = []
     minutes = (
         int(self.total_budget // 60)
         if self.total_budget is not None
@@ -218,14 +230,21 @@ class WorkflowRunner:
     if preflight:
       user_content = f"{user_content}\n\n---\n{preflight}"
 
+    fmt_kwargs: dict[str, Any] = {
+        "workdir": self.session.workdir,
+        "mcp": mcp_section,
+        "minutes": minutes,
+    }
+    if use_structured:
+      fmt_kwargs["expert_guidance"] = (
+          experts.render_expert_guidance(self.active_experts, role="solver")
+          if self.config.discipline_experts
+          else ""
+      )
     work_messages: list[dict[str, Any]] = [
         {
             "role": "system",
-            "content": system_tmpl.format(
-                workdir=self.session.workdir,
-                mcp=mcp_section,
-                minutes=minutes,
-            ),
+            "content": system_tmpl.format(**fmt_kwargs),
         },
         {"role": "user", "content": user_content},
     ]
@@ -381,6 +400,13 @@ class WorkflowRunner:
               "content": prompts.BLIND_SPEC_SYSTEM.format(
                   workdir=self.session.workdir,
                   mcp=verifier_mcp,
+                  expert_guidance=(
+                      experts.render_expert_guidance(
+                          self.active_experts, role="blind_spec"
+                      )
+                      if self.config.discipline_experts
+                      else ""
+                  ),
               ),
           },
           {
@@ -445,6 +471,13 @@ class WorkflowRunner:
               "content": prompts.BLIND_VERIFIER_SYSTEM.format(
                   workdir=self.session.workdir,
                   mcp=verifier_mcp,
+                  expert_guidance=(
+                      experts.render_expert_guidance(
+                          self.active_experts, role="verifier"
+                      )
+                      if self.config.discipline_experts
+                      else ""
+                  ),
               ),
           },
           {"role": "user", "content": "\n\n".join(review_prompt_parts)},

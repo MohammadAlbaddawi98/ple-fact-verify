@@ -42,6 +42,7 @@ class Config:
   verify_min_budget_sec: int
   blind_spec_first: bool
   preflight_probe: bool
+  discipline_experts: bool
   adaptive_effort: bool
   finish_margin_sec: int
   verify_reserve_share: float
@@ -77,6 +78,7 @@ class Config:
         verify_min_budget_sec=_int_env("VERIFY_MIN_BUDGET_SEC", 900, 0, 7200),
         blind_spec_first=_bool_env("BLIND_SPEC_FIRST", True),
         preflight_probe=_bool_env("PREFLIGHT_PROBE", True),
+        discipline_experts=_bool_env("DISCIPLINE_EXPERTS", True),
         adaptive_effort=_bool_env("ADAPTIVE_EFFORT", False),
         finish_margin_sec=_int_env("FINISH_MARGIN_SEC", 180, 15, 900),
         verify_reserve_share=0.22,

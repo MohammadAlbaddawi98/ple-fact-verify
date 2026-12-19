@@ -16,7 +16,7 @@ from typing import Any
 
 import taskbridge
 
-from ple_agent import audit
+from ple_agent import audit, experts
 from ple_agent.client import clip_text
 from ple_agent.config import Config
 from ple_agent.state import WorkspaceState
@@ -198,6 +198,24 @@ MCP_CATALOG_TOOLS = [
     ),
 ]
 
+EXPERT_CHECK_TOOL = tool_spec(
+    "engineering_check",
+    "Run a deterministic zero-LLM-token, read-only discipline engineering "
+    "verification check (units_convert, mechanical_hydronics, "
+    "electrical_feeder, structural_equilibrium, civil_datum_geotech, "
+    "cad_clearance_continuity). Checks exact & rounded limits and flags <5% "
+    "borderline margins.",
+    ["check_type", "params"],
+    check_type={
+        "type": "string",
+        "enum": list(experts.VALID_CHECK_TYPES),
+    },
+    params={
+        "type": "object",
+        "description": "Parameters for the selected check_type.",
+    },
+)
+
 _REQ_FIELDS = frozenset({
     "req_id",
     "description",
@@ -327,7 +345,9 @@ class ToolExecutor:
         }
         for name, (_, t) in self.mcp_map.items()
     ]
-    base_count = len(BASE_READ_TOOLS) + len(WRITE_TOOLS) + len(STATE_TOOLS)
+    base_count = len(BASE_READ_TOOLS) + len(WRITE_TOOLS) + len(STATE_TOOLS) + (
+        1 if self.config.discipline_experts else 0
+    )
     if (
         len(json.dumps(functions)) <= self.config.direct_mcp_chars
         and base_count + len(functions) <= self.config.max_tools
@@ -381,6 +401,8 @@ class ToolExecutor:
 
   def solver_tools(self, include_state_tools: bool = True) -> list[dict[str, Any]]:
     tools = list(BASE_READ_TOOLS) + list(WRITE_TOOLS)
+    if self.config.discipline_experts:
+      tools.append(EXPERT_CHECK_TOOL)
     if include_state_tools:
       tools += list(STATE_TOOLS)
     if self.mcp_map:
@@ -393,6 +415,8 @@ class ToolExecutor:
   def verifier_tools(self) -> list[dict[str, Any]]:
     """Strictly read-only tools for the Fresh Blind Verifier."""
     tools = list(BASE_READ_TOOLS)
+    if self.config.discipline_experts:
+      tools.append(EXPERT_CHECK_TOOL)
     if self.mcp_map:
       if self.mcp_use_catalog:
         tools += list(MCP_CATALOG_TOOLS)
@@ -727,6 +751,20 @@ class ToolExecutor:
         audit_paths = None
       _, summary = await self.run_audit(audit_paths)
       return summary
+    if name == "engineering_check":
+      if not self.config.discipline_experts:
+        return "error: tool `engineering_check` is disabled (DISCIPLINE_EXPERTS=0)"
+      check_type = str(args.get("check_type") or "")
+      raw_params = args.get("params")
+      if isinstance(raw_params, str):
+        try:
+          raw_params = json.loads(raw_params)
+        except ValueError as exc:
+          return f"error: invalid JSON params for engineering_check ({exc})"
+      res = experts.run_engineering_check(
+          check_type, raw_params if isinstance(raw_params, dict) else None
+      )
+      return json.dumps(res, ensure_ascii=False)
 
     if read_only:
       return f"error: tool `{name}` is disabled in read-only verification mode"

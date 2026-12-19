@@ -561,6 +561,7 @@ class WorkspaceState:
     self.best_snapshot: SnapshotRecord | None = None
     self.last_audit: dict[str, Any] | None = None
     self.preflight_summary: str = ""
+    self.active_experts: list[str] = []
 
   def mark_modified(self, path: str) -> None:
     if path and not is_scratch_path(path, self.scratch_dir) and path not in self.modified_paths:
@@ -618,7 +619,12 @@ class WorkspaceState:
 
   def render_compaction_anchor(self) -> str:
     """Compact structured state block preserved across context compaction."""
-    return "\n\n".join([
+    sections = []
+    if self.active_experts:
+      sections.append(
+          "### Active Discipline Experts\n" + ", ".join(self.active_experts)
+      )
+    sections.extend([
         "### Preserved Requirement Checklist\n" + self.checklist.render_compact(),
         "### Preserved Fact Ledger\n" + self.facts.render_compact(),
         "### Modified / Candidate Deliverable Paths\n"
@@ -626,3 +632,4 @@ class WorkspaceState:
         "### Executed State-Mutating MCP Actions (DO NOT DUPLICATE)\n"
         + self.actions.render_compact(),
     ])
+    return "\n\n".join(sections)

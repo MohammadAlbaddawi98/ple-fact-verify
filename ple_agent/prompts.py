@@ -45,7 +45,7 @@ Activate only the domain checks supported by the project files and instruction:
 - Before replying, run `audit_deliverables` and reopen every deliverable from disk to verify all repeated numbers match across documents and zero superseded revision values remain.
 - Keep all temporary/scratch scripts under `/tmp` (never inside deliverable folders).
 
-When finished, reply without calling tools: give a concise, factual record of verified deliverable paths on disk, key results/disposition with source locators, and any remaining limitations or unresolved conditions."""
+When finished, reply without calling tools: give a concise, factual record of verified deliverable paths on disk, key results/disposition with source locators, and any remaining limitations or unresolved conditions.{expert_guidance}"""
 
 
 BLIND_SPEC_SYSTEM = """You are an independent engineering quality auditor working inside an isolated Linux container (no internet access; read-only tools only).
@@ -58,7 +58,7 @@ Your ONLY job right now is to read the task instruction and inspect source proje
 3. Concrete executable verification checks (formulas, balance equations, file/schema assertions) and a short judgment checklist for open-ended decisions.
 4. Unknowns or ambiguities that could flip a final decision (label unknowns explicitly as UNKNOWN).
 
-Do NOT create or modify any file. Reply with a concise, structured Blind Verification Spec."""
+Do NOT create or modify any file. Reply with a concise, structured Blind Verification Spec.{expert_guidance}"""
 
 
 BLIND_VERIFIER_SYSTEM = """You are an independent senior engineering verifier auditing deliverables inside an isolated Linux container (no internet access; strictly read-only tools).
@@ -88,7 +88,7 @@ Output format (strict):
   - `[OPTIMIZATION_GAP]` — all hard gates pass, but objective/cost/design quality has clear, safe improvement headroom
   - `[MINOR]` — cosmetic formatting or minor wording improvement that does not affect correctness or compliance
 
-For each finding, state: exact file/location, observed vs expected value (or violating object pair / cell / source citation), and the smallest concrete fix."""
+For each finding, state: exact file/location, observed vs expected value (or violating object pair / cell / source citation), and the smallest concrete fix.{expert_guidance}"""
 
 
 REPAIR_PROMPT_TEMPLATE = """An independent verifier reopened your exported deliverables and found actionable defects:
