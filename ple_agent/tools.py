@@ -61,7 +61,9 @@ BASE_READ_TOOLS = [
     ),
     tool_spec(
         "read_file",
-        "Read a UTF-8 text file from the task container.",
+        "Read a UTF-8 text file from the task container. NEVER use on binary"
+        " files (.xlsx, .pdf, .docx, .zip, .ifc, .dxf, images); inspect binary"
+        " files via bash with python3.",
         ["path"],
         path={"type": "string"},
     ),
@@ -112,9 +114,21 @@ WRITE_TOOLS = [
 STATE_TOOLS = [
     tool_spec(
         "record_requirement",
-        "Register or update a requirement in the structured Requirement Checklist"
-        " (stored in harness memory, never in task deliverables).",
-        ["req_id", "description"],
+        "Register or update one or more requirements in the structured"
+        " Requirement Checklist (stored in harness memory, never in task"
+        " deliverables). Prefer batching multiple requirements via `items=[...]`"
+        " in a single call.",
+        [],
+        items={
+            "type": "array",
+            "items": {"type": "object"},
+            "description": (
+                "Optional batch list of requirement objects (each accepting"
+                " req_id, description, deliverable_path, expected_format,"
+                " units_or_rounding, source, explicit, validation_plan,"
+                " status, notes)."
+            ),
+        },
         req_id={"type": "string"},
         description={"type": "string"},
         deliverable_path={"type": "string"},
@@ -131,11 +145,21 @@ STATE_TOOLS = [
     ),
     tool_spec(
         "record_fact",
-        "Record or update a verified engineering fact with value, unit, source"
-        " locator, revision, authority, confidence, competing readings, and"
-        " dependent fact IDs. Updating a value automatically invalidates"
-        " dependents and records the old value as superseded.",
-        ["fact_id", "key", "value"],
+        "Record or update one or more verified engineering facts with value,"
+        " unit, source locator, revision, authority, confidence, competing"
+        " readings, and dependent fact IDs. Updating a value automatically"
+        " invalidates dependents and records the old value as superseded."
+        " Prefer batching multiple facts via `items=[...]` in a single call.",
+        [],
+        items={
+            "type": "array",
+            "items": {"type": "object"},
+            "description": (
+                "Optional batch list of fact objects (each accepting fact_id,"
+                " key, value, unit, source_locator, revision, authority, scope,"
+                " confidence, competing_readings, dependents)."
+            ),
+        },
         fact_id={"type": "string"},
         key={"type": "string"},
         value={"type": "string"},
@@ -216,6 +240,12 @@ EXPERT_CHECK_TOOL = tool_spec(
         "description": "Parameters for the selected check_type.",
     },
 )
+
+BINARY_EXTENSIONS = frozenset({
+    ".xlsx", ".xls", ".xlsm", ".zip", ".pdf", ".docx", ".doc", ".pptx", ".ppt",
+    ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tif", ".tiff", ".webp",
+    ".dwg", ".rvt", ".bin", ".tar", ".gz", ".7z", ".sqlite", ".db", ".parquet",
+})
 
 _REQ_FIELDS = frozenset({
     "req_id",
@@ -306,6 +336,16 @@ class ToolExecutor:
     if path.startswith("/"):
       return posixpath.normpath(path)
     return posixpath.normpath(posixpath.join(self.session.workdir, path))
+
+  def resolve_audit_path(self, path: str) -> str:
+    if path.startswith("/"):
+      return posixpath.normpath(path)
+    if self.state.project_root:
+      base_name = posixpath.basename(self.state.project_root.rstrip("/"))
+      norm_rel = posixpath.normpath(path).lstrip("/")
+      if base_name and norm_rel != base_name and not norm_rel.startswith(f"{base_name}/"):
+        return posixpath.normpath(posixpath.join(self.state.project_root, norm_rel))
+    return self.resolve_path(path)
 
   async def connect_mcp(self) -> str:
     """Connects to all declared task MCP servers and sets direct vs catalog mode."""
@@ -455,15 +495,42 @@ class ToolExecutor:
         except (TypeError, ValueError):
           self.state.baseline_started_ns = 0
         self._preflight_captured = True
+        wd_prefix = self.session.workdir.rstrip("/") + "/"
+        top_dirs: set[str] = set()
+        all_under_single = True
+        for fp_path in self.state.baseline_files:
+          if not fp_path.startswith(wd_prefix):
+            continue
+          rel = fp_path[len(wd_prefix):]
+          if "/" not in rel:
+            all_under_single = False
+            break
+          seg = rel.split("/", 1)[0]
+          if not seg or seg.startswith("."):
+            all_under_single = False
+            break
+          top_dirs.add(seg)
+          if len(top_dirs) > 1:
+            all_under_single = False
+            break
+        if all_under_single and len(top_dirs) == 1:
+          only_dir = next(iter(top_dirs))
+          self.state.project_root = posixpath.join(self.session.workdir.rstrip("/"), only_dir)
       pkgs = ", ".join(sorted((data.get("packages") or {}).keys())) or "(none)"
       cli = ", ".join(sorted((data.get("cli_tools") or {}).keys())) or "(none)"
       entries = data.get("entries") or []
       entries_str = "\n".join(f"  {e}" for e in entries[:60]) or "  (empty)"
+      proj_line = (
+          f"- Detected project directory: {self.state.project_root}\n"
+          if self.state.project_root
+          else ""
+      )
       summary = (
           f"Container Preflight Inventory (Python {data.get('python', '?')},"
           f" free_disk={data.get('free_disk_mb', '?')} MB):\n"
           f"- Installed Python libs: {pkgs}\n"
           f"- CLI tools: {cli}\n"
+          f"{proj_line}"
           f"- Initial files under {self.session.workdir}"
           f" (and /filesystem if present):\n{entries_str}"
       )
@@ -498,13 +565,18 @@ class ToolExecutor:
       return []
 
   async def run_audit(
-      self, paths: list[str] | None = None, *, discover: bool = True
+      self,
+      paths: list[str] | None = None,
+      *,
+      discover: bool = True,
+      track_verifier: bool = False,
   ) -> tuple[dict[str, Any], str]:
     """Executes deterministic reopened-deliverable audit inside the task container."""
     if paths is None and discover:
       await self.discover_modified_deliverables()
     raw_paths = paths or self.state.candidate_deliverable_paths()
-    resolved = [self.resolve_path(p) for p in raw_paths if p]
+    resolver = self.resolve_audit_path if paths else self.resolve_path
+    resolved = [resolver(p) for p in raw_paths if p]
     stale = [
         {
             "fact_id": f.fact_id,
@@ -551,7 +623,8 @@ class ToolExecutor:
           "cross_doc_issues": [],
           "fact_coverage": {},
       }
-      self.state.last_audit = empty
+      if not (paths is None and self.state.verifier_hard_defects):
+        self.state.last_audit = empty
       if hard_defects or competing_warnings:
         return empty, audit.format_audit_summary(empty)
       return empty, "Deterministic Export Audit: no candidate deliverable paths recorded yet."
@@ -569,6 +642,8 @@ class ToolExecutor:
     parsed = audit.parse_audit_output(res.get("output") or "")
     if competing_warnings:
       parsed.setdefault("warnings", []).extend(competing_warnings)
+    if track_verifier:
+      self.state.update_verifier_defects(parsed, resolved)
     self.state.last_audit = parsed
     return parsed, audit.format_audit_summary(parsed)
 
@@ -766,7 +841,7 @@ class ToolExecutor:
         audit_paths = [str(p) for p in raw_paths if p]
       else:
         audit_paths = None
-      _, summary = await self.run_audit(audit_paths)
+      _, summary = await self.run_audit(audit_paths, track_verifier=read_only)
       return summary
     if name == "engineering_check":
       if not self.config.discipline_experts:
@@ -798,6 +873,20 @@ class ToolExecutor:
           bool(args.get("replace_all", False)),
       )
     if name == "record_requirement":
+      raw_items = args.get("items")
+      if isinstance(raw_items, list):
+        if not raw_items:
+          return "error: record_requirement 'items' list is empty"
+        out_lines: list[str] = []
+        for idx, item in enumerate(raw_items):
+          if not isinstance(item, dict) or "description" not in item or item.get("description") is None:
+            out_lines.append(f"error: items[{idx}] requires 'description'")
+            continue
+          filtered = {k: v for k, v in item.items() if k in _REQ_FIELDS}
+          filtered.setdefault("req_id", "")
+          rec = self.state.checklist.upsert(**filtered)
+          out_lines.append(f"Recorded requirement {rec.req_id} ({rec.status})")
+        return "\n".join(out_lines)
       if "description" not in args or args.get("description") is None:
         return "error: record_requirement requires 'description'"
       filtered = {k: v for k, v in args.items() if k in _REQ_FIELDS}
@@ -805,6 +894,29 @@ class ToolExecutor:
       rec = self.state.checklist.upsert(**filtered)
       return f"Recorded requirement {rec.req_id} ({rec.status})"
     if name == "record_fact":
+      raw_items = args.get("items")
+      if isinstance(raw_items, list):
+        if not raw_items:
+          return "error: record_fact 'items' list is empty"
+        out_lines = []
+        for idx, item in enumerate(raw_items):
+          if (
+              not isinstance(item, dict)
+              or "key" not in item
+              or item.get("key") is None
+              or "value" not in item
+              or item.get("value") is None
+          ):
+            out_lines.append(f"error: items[{idx}] requires 'key' and 'value'")
+            continue
+          filtered = {k: v for k, v in item.items() if k in _FACT_FIELDS}
+          filtered.setdefault("fact_id", "")
+          rec, invalidated = self.state.facts.record(**filtered)
+          msg = f"Recorded fact {rec.fact_id}: {rec.key} = {rec.value} {rec.unit}".strip()
+          if invalidated:
+            msg += f" | INVALIDATED dependent facts: {', '.join(invalidated)}"
+          out_lines.append(msg)
+        return "\n".join(out_lines)
       if "key" not in args or args.get("key") is None or "value" not in args or args.get("value") is None:
         return "error: record_fact requires 'key' and 'value'"
       filtered = {k: v for k, v in args.items() if k in _FACT_FIELDS}
@@ -879,6 +991,13 @@ class ToolExecutor:
 
   async def _read_file(self, path: str) -> str:
     resolved = self.resolve_path(path)
+    ext = posixpath.splitext(resolved)[1].lower()
+    if ext in BINARY_EXTENSIONS:
+      return (
+          f"{resolved} is a binary {ext} file; inspect with bash"
+          " (python3 with openpyxl/pymupdf/python-docx/zipfile/etc.)"
+          " instead of read_file."
+      )
     data = await self.session.read_file(resolved)
     if b"\0" in data[:8192]:
       return (

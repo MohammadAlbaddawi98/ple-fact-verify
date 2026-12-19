@@ -26,9 +26,9 @@ Working directory: {workdir}. Total time budget: ~{minutes} minutes (remaining t
 Execute this two-path engineering workflow anchored on a single source of verified facts:
 
 ### Path A — Derive Checks & Verify Evidence Before Solving
-1. Read the entire instruction word for word. Call `record_requirement` for every required deliverable (exact path, format, units/rounding, explicit requirement vs assumption, validation plan) and prohibited change.
-2. Inventory project files and permitted MCP sources (revisions, drawing numbers, dates, authority first). Cross-check critical numbers, symbols, decimal points, table headers, and callouts using two independent representations when feasible (e.g., dual PDF parser or cropped image check; formula + cached value + hidden rows in spreadsheets; coordinate datum/scale/orientation in CAD).
-3. Record critical governing inputs and computed outputs in `record_fact` (value, unit, exact source locator, revision, authority, scope, confidence, competing readings, dependents). Keep competing readings separate; establish governing supersession strictly from project evidence. Never invent code clauses or numerical defaults.
+1. Read the entire instruction word for word. Call `record_requirement` (batching via `items=[...]` in one call rather than 1 item per turn) for every required deliverable (exact absolute path, format, units/rounding, explicit requirement vs assumption, validation plan) and prohibited change.
+2. Inventory project files and permitted MCP sources (revisions, drawing numbers, dates, authority first). Cross-check critical numbers, symbols, decimal points, table headers, and callouts using two independent representations when feasible (e.g., dual PDF parser or cropped image check; formula + cached value + hidden rows in spreadsheets; coordinate datum/scale/orientation in CAD). NEVER call `read_file` on binary files (`.xlsx`, `.pdf`, `.docx`, `.zip`, `.ifc`, `.dxf`, images); inspect them via `bash` + `python3`.
+3. Record critical governing inputs and computed outputs in `record_fact` (batching via `items=[...]` when recording multiple facts; include value, unit, exact source locator, revision, authority, scope, confidence, competing readings, dependents). Keep competing readings separate; establish governing supersession strictly from project evidence. Never invent code clauses or numerical defaults.
 
 ### Path B — Solve for Feasibility First, Then Improve Design
 Activate only the domain checks supported by the project files and instruction:
@@ -41,8 +41,8 @@ Activate only the domain checks supported by the project files and instruction:
 
 ### Export & Atomic Delivery Hygiene
 - Generate all deliverables from the same verified Fact Ledger. Write a valid feasible deliverable early; call `snapshot_deliverables` before risky optimizations or major edits.
-- Produce real binary/office formats (`.docx`, `.xlsx`, `.pdf`, `.ifc`, `.dxf`, `.zip`) with code; recalculate `.xlsx` formulas (e.g., via LibreOffice if installed) so cached values are populated and zero formula errors exist.
-- Before replying, run `audit_deliverables` and reopen every deliverable from disk to verify all repeated numbers match across documents and zero superseded revision values remain.
+- Produce real binary/office formats (`.docx`, `.xlsx`, `.pdf`, `.ifc`, `.dxf`, `.zip`) with code; recalculate `.xlsx` formulas in one step via `libreoffice --headless --convert-to xlsx` (when installed) rather than hand-patching XML so cached values are populated and zero formula errors exist.
+- Before replying, run `audit_deliverables` and reopen every deliverable from disk to verify every required deliverable exists, all repeated numbers match across documents, and zero superseded revision values remain.
 - Keep all temporary/scratch scripts under `/tmp` (never inside deliverable folders).
 
 When finished, reply without calling tools: give a concise, factual record of verified deliverable paths on disk, key results/disposition with source locators, and any remaining limitations or unresolved conditions.{expert_guidance}"""

@@ -52,11 +52,15 @@ class Config:
   keep_recent_results: int
   loop_repeat_limit: int
   max_turns_per_phase: int
+  max_blind_spec_turns: int
+  max_verifier_turns: int
+  max_repair_turns: int
   log_level: str
 
   @classmethod
   def from_env(cls) -> "Config":
     model_name = os.environ.get("MODEL_NAME", "").strip()
+    model_low = model_name.lower()
     mode = os.environ.get("HARNESS_MODE", "fact_verify").strip().lower()
     if mode not in VALID_MODES:
       mode = "fact_verify"
@@ -64,8 +68,14 @@ class Config:
     if effort not in VALID_EFFORTS:
       effort = "default"
     # Gemini 4 caps output tokens at 65,536 (docs/models.md).
-    max_out_cap = 65536 if "gemini" in model_name.lower() else 128000
+    max_out_cap = 65536 if "gemini" in model_low else 128000
     max_output_tokens = _int_env("MAX_OUTPUT_TOKENS", 32000, 1024, max_out_cap)
+    if "gpt-oss" in model_low:
+      default_compact = 90000
+    elif any(k in model_low for k in ("gemini-4", "gemini-3.8", "gemini-3", "claude")):
+      default_compact = 450000
+    else:
+      default_compact = 160000
     return cls(
         model_name=model_name,
         model_base_url=os.environ.get("MODEL_BASE_URL", "").strip(),
@@ -73,21 +83,24 @@ class Config:
         mode=mode,
         reasoning_effort=effort,
         max_output_tokens=max_output_tokens,
-        compact_at_tokens=_int_env("COMPACT_AT_TOKENS", 220000, 16000, 900000),
+        compact_at_tokens=_int_env("COMPACT_AT_TOKENS", default_compact, 16000, 900000),
         max_repair_rounds=_int_env("MAX_REPAIR_ROUNDS", 2, 0, 5),
         verify_min_budget_sec=_int_env("VERIFY_MIN_BUDGET_SEC", 900, 0, 7200),
         blind_spec_first=_bool_env("BLIND_SPEC_FIRST", True),
         preflight_probe=_bool_env("PREFLIGHT_PROBE", True),
         discipline_experts=_bool_env("DISCIPLINE_EXPERTS", True),
-        adaptive_effort=_bool_env("ADAPTIVE_EFFORT", False),
+        adaptive_effort=_bool_env("ADAPTIVE_EFFORT", True),
         finish_margin_sec=_int_env("FINISH_MARGIN_SEC", 180, 15, 900),
         verify_reserve_share=0.22,
-        tool_result_chars=_int_env("TOOL_RESULT_CHARS", 28000, 4000, 80000),
+        tool_result_chars=_int_env("TOOL_RESULT_CHARS", 20000, 4000, 80000),
         direct_mcp_chars=40000,
         max_tools=128,
         keep_recent_results=12,
         loop_repeat_limit=_int_env("LOOP_REPEAT_LIMIT", 4, 2, 10),
         max_turns_per_phase=_int_env("MAX_TURNS_PER_PHASE", 120, 10, 500),
+        max_blind_spec_turns=_int_env("MAX_BLIND_SPEC_TURNS", 10, 2, 60),
+        max_verifier_turns=_int_env("MAX_VERIFIER_TURNS", 24, 4, 100),
+        max_repair_turns=_int_env("MAX_REPAIR_TURNS", 35, 4, 120),
         log_level=os.environ.get("LOG_LEVEL", "info").strip().lower(),
     )
 

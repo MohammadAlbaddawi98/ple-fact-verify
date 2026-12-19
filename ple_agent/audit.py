@@ -108,13 +108,16 @@ for root in roots:
 
 pkgs = [
     "numpy", "scipy", "pandas", "openpyxl", "xlrd", "docx", "pptx",
-    "pypdf", "pypdf2", "pdfplumber", "fitz", "PIL", "matplotlib",
+    "pypdf", "pypdf2", "pdfplumber", "pymupdf", "fitz", "PIL", "matplotlib",
     "ifcopenshell", "ezdxf", "shapely", "trimesh", "cvxpy", "pulp",
     "ortools", "yaml", "reportlab", "weasyprint",
 ]
+import warnings
 for pkg in pkgs:
     try:
-        __import__(pkg)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            __import__(pkg)
         out["packages"][pkg] = True
     except Exception:
         pass

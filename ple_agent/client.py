@@ -101,8 +101,28 @@ def clip_text(text: str, limit: int) -> str:
   )
 
 
+_HARMONY_FINAL_RE = re.compile(
+    r"<\|channel\|>\s*final\s*<\|message\|>", re.I
+)
+_HARMONY_STOP_RE = re.compile(
+    r"<\|(?:end|return|call|start|channel|message|constrain)\|>"
+)
+
+
 def visible_text(text: str) -> str:
-  return re.sub(r"<think>.*?(</think>|$)", "", text or "", flags=re.S).strip()
+  cleaned = re.sub(r"<think>.*?(</think>|$)", "", text or "", flags=re.S)
+  if "<|channel|>" in cleaned:
+    matches = list(_HARMONY_FINAL_RE.finditer(cleaned))
+    if not matches:
+      return ""
+    cleaned = _HARMONY_STOP_RE.split(cleaned[matches[-1].end():], maxsplit=1)[0]
+  else:
+    cleaned = _HARMONY_STOP_RE.sub("", cleaned)
+  return cleaned.strip()
+
+
+def has_harmony_leak(text: str) -> bool:
+  return bool(text and "<|channel|>" in text and not visible_text(text))
 
 
 def parse_tool_arguments(call: dict[str, Any]) -> dict[str, Any] | str:

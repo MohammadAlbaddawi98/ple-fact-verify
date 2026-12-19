@@ -562,6 +562,42 @@ class WorkspaceState:
     self.last_audit: dict[str, Any] | None = None
     self.preflight_summary: str = ""
     self.active_experts: list[str] = []
+    self.project_root: str = ""
+    self.verifier_hard_defects: list[dict[str, Any]] = []
+
+  def reset_verifier_defects(self) -> None:
+    self.verifier_hard_defects = []
+
+  def update_verifier_defects(
+      self, report: dict[str, Any], audited_paths: list[str] | None = None
+  ) -> None:
+    new_defects = [
+        d for d in (report.get("hard_defects") or []) if isinstance(d, dict)
+    ]
+    failed_paths = {str(d.get("path") or "") for d in new_defects}
+    cleared_paths = {
+        str(p) for p in (report.get("files") or {}) if str(p) not in failed_paths
+    }
+    if audited_paths:
+      for p in audited_paths:
+        sp = str(p)
+        if sp and sp not in failed_paths:
+          cleared_paths.add(sp)
+    if cleared_paths:
+      self.verifier_hard_defects = [
+          d
+          for d in self.verifier_hard_defects
+          if str(d.get("path") or "") not in cleared_paths
+      ]
+    seen = {
+        (str(d.get("path") or ""), str(d.get("code") or ""))
+        for d in self.verifier_hard_defects
+    }
+    for d in new_defects:
+      key = (str(d.get("path") or ""), str(d.get("code") or ""))
+      if key not in seen:
+        seen.add(key)
+        self.verifier_hard_defects.append(dict(d))
 
   def mark_modified(self, path: str) -> None:
     if path and not is_scratch_path(path, self.scratch_dir) and path not in self.modified_paths:

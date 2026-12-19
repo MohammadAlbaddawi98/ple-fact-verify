@@ -23,6 +23,7 @@ from ple_agent.client import (
     ModelClient,
     OutOfTime,
     clip_text,
+    has_harmony_leak,
     parse_tool_arguments,
     visible_text,
 )
@@ -70,11 +71,28 @@ class VerifierAssessment:
     return self.counts.get("MINOR", 0)
 
 
+_DELIVERABLE_HINT_RE = re.compile(
+    r"(?:\.(?:zip|xlsx|xlsm|pdf|docx|ifc|dxf|json|csv|md|txt|py|xml)\b"
+    r"|(?:/|^|\s)(?:output|deliverables?)/"
+    r"|/(?:filesystem|app)/"
+    r"|\b(?:deliverables?|submission|workbook|spreadsheet|report|memo|save to|write to)\b)",
+    re.I,
+)
+
+
+def _instruction_expects_deliverables(instruction: str) -> bool:
+  return bool(_DELIVERABLE_HINT_RE.search(instruction or ""))
+
+
 def parse_verifier_verdict(text: str) -> VerifierAssessment:
   """Parses verifier text into structured severity counts and pass/fail state."""
   cleaned = (text or "").strip()
   norm = cleaned.strip("*_`.\r\n\t ").upper()
-  if norm in ("", "PASS"):
+  if not norm:
+    return VerifierAssessment(
+        passed=False, counts={"HARD_GATE_FAIL": 1}, raw="(empty verifier output)"
+    )
+  if norm == "PASS":
     return VerifierAssessment(passed=True, counts={}, raw=cleaned)
   counts: dict[str, int] = {}
   for m in SEVERITY_RE.finditer(cleaned):
@@ -430,6 +448,7 @@ class WorkflowRunner:
           role="blind_spec",
           read_only=True,
           update_final=False,
+          max_turns=self.config.max_blind_spec_turns,
       )
       await self._guard_readonly_integrity(
           pre_spec_hashes, pre_spec_paths, "BLIND_SPEC", snap=last_accepted_snap
@@ -442,6 +461,7 @@ class WorkflowRunner:
     for round_idx in range(max_rounds):
       if not self._has_time_for(self.finish_margin + 150.0):
         break
+      self.state.reset_verifier_defects()
       verify_reserve = (
           self.finish_margin
           if self.total_budget is None
@@ -489,6 +509,7 @@ class WorkflowRunner:
           role="verifier",
           read_only=True,
           update_final=False,
+          max_turns=self.config.max_verifier_turns,
       )
       # Guard read-only verifier integrity: if verifier altered deliverables or
       # created stray files via bash despite instructions, restore immediately.
@@ -496,15 +517,66 @@ class WorkflowRunner:
           pre_verify_hashes, pre_verify_paths, "VERIFIER", snap=last_accepted_snap
       )
 
+      effective_hard: list[dict[str, Any]] = []
+      seen_keys: set[tuple[str, str]] = set()
+      for src_d in list(audit_report.get("hard_defects") or []) + list(
+          self.state.verifier_hard_defects
+      ):
+        if not isinstance(src_d, dict):
+          continue
+        k = (str(src_d.get("path") or ""), str(src_d.get("code") or ""))
+        if k not in seen_keys:
+          seen_keys.add(k)
+          effective_hard.append(dict(src_d))
+      if (
+          not self.state.candidate_deliverable_paths()
+          and not self.state.actions.calls
+          and _instruction_expects_deliverables(self.session.instruction)
+      ):
+        k_nd = ("(deliverables)", "NO_DELIVERABLES_FOUND")
+        if k_nd not in seen_keys:
+          seen_keys.add(k_nd)
+          effective_hard.append({
+              "path": "(deliverables)",
+              "code": "NO_DELIVERABLES_FOUND",
+              "message": (
+                  "Zero deliverable files were created or modified on disk and"
+                  " zero MCP actions were executed."
+              ),
+          })
+      effective_audit = {
+          **(audit_report or {}),
+          "ok": not effective_hard,
+          "hard_defects": effective_hard,
+      }
+      repair_audit_summary = audit_summary
+      extra_ver_lines = [
+          f"- [{d.get('code')}] {d.get('path')}: {d.get('message')}"
+          for d in effective_hard
+          if (str(d.get("path") or ""), str(d.get("code") or ""))
+          not in {
+              (str(a.get("path") or ""), str(a.get("code") or ""))
+              for a in (audit_report.get("hard_defects") or [])
+              if isinstance(a, dict)
+          }
+      ]
+      if extra_ver_lines:
+        repair_audit_summary = (
+            audit_summary
+            + "\n\nVerifier-discovered hard audit defects:\n"
+            + "\n".join(extra_ver_lines)
+        )
+
       assessment = parse_verifier_verdict(verdict_text)
       await self.session.log(
           f"verifier round {round_idx + 1}: passed={assessment.passed}"
           f" counts={assessment.counts}"
+          f" effective_hard={len(effective_hard)}"
       )
 
       do_repair, reason = should_trigger_repair(
           assessment=assessment,
-          audit_report=audit_report,
+          audit_report=effective_audit,
           time_left_sec=self.session.time_left(),
           total_budget_sec=self.total_budget,
           finish_margin_sec=self.finish_margin,
@@ -517,13 +589,13 @@ class WorkflowRunner:
         break
 
       # Record pre-repair defect baseline so we can roll back on regression.
-      pre_hard_defects = len(audit_report.get("hard_defects") or [])
+      pre_hard_defects = len(effective_hard)
       pre_snap = last_accepted_snap or self.state.best_snapshot
       pre_paths = self._resolved_candidate_paths()
 
       repair_msg = prompts.REPAIR_PROMPT_TEMPLATE.format(
           verdict=verdict_text or "(see deterministic export audit)",
-          audit_section=f"## Latest Deterministic Export Audit\n{audit_summary}",
+          audit_section=f"## Latest Deterministic Export Audit\n{repair_audit_summary}",
       )
       work_messages.append({"role": "user", "content": repair_msg})
       new_summary = await self._run_loop(
@@ -533,6 +605,7 @@ class WorkflowRunner:
           role="repair",
           read_only=False,
           update_final=True,
+          max_turns=self.config.max_repair_turns,
       )
       post_audit, post_audit_summary = await self.tools.run_audit()
       post_hard_defects = len(post_audit.get("hard_defects") or [])
@@ -571,21 +644,23 @@ class WorkflowRunner:
       role: str,
       read_only: bool,
       update_final: bool,
+      max_turns: int | None = None,
   ) -> str:
     """Runs a streaming tool-calling loop with compaction, turn cap, and deadline wrap-up."""
-    nudges, head, turns = 0, "", 0
+    turn_limit = max_turns if max_turns is not None else self.config.max_turns_per_phase
+    nudges, zero_deliv_nudges, head, turns = 0, 0, "", 0
     while True:
       left = self.session.time_left()
       if left is not None and left < reserve_sec:
         return await self._wrap_up(
             messages, tools, role=role, reason="Time for this phase is up.", update_final=update_final
         )
-      if turns >= self.config.max_turns_per_phase:
+      if turns >= turn_limit:
         return await self._wrap_up(
             messages,
             tools,
             role=role,
-            reason=f"Phase turn limit ({self.config.max_turns_per_phase}) reached.",
+            reason=f"Phase turn limit ({turn_limit}) reached.",
             update_final=update_final,
         )
       turns += 1
@@ -618,6 +693,17 @@ class WorkflowRunner:
         self.session.final_message = text
 
       if not reply.calls:
+        if has_harmony_leak(reply.text) and nudges < 3:
+          nudges += 1
+          messages.append({
+              "role": "user",
+              "content": (
+                  "Invoke tools using structured function tool calls (not raw"
+                  " <|channel|> text). Continue solving and finish only after"
+                  " delivering and verifying all required files on disk."
+              ),
+          })
+          continue
         if visible_text(reply.text) and reply.finish == "length":
           nudges, head = 0, head + reply.text
           messages.append({
@@ -628,6 +714,25 @@ class WorkflowRunner:
               ),
           })
           continue
+        if (
+            role == "solver"
+            and zero_deliv_nudges < 2
+            and not self.state.actions.calls
+            and _instruction_expects_deliverables(self.session.instruction)
+            and self._has_time_for(reserve_sec + 60.0)
+        ):
+          await self.tools.discover_modified_deliverables()
+          if not self.state.modified_paths and not self.state.discovered_paths:
+            zero_deliv_nudges += 1
+            messages.append({
+                "role": "user",
+                "content": (
+                    "No deliverable files have been created or modified on disk"
+                    " yet. Write and verify every required deliverable file on"
+                    " disk before returning your final summary."
+                ),
+            })
+            continue
         if visible_text(reply.text) or nudges >= 2:
           return text or (self.session.final_message if update_final else "")
         nudges += 1
@@ -723,27 +828,31 @@ class WorkflowRunner:
         self.client.estimate_tokens(messages),
         self.client.prompt_tokens_for(messages) if force else 0,
     )
-    target = tool_msgs if force else tool_msgs[: -self.config.keep_recent_results]
-    for _, m in target:
-      if force and self.client.context_window and size <= self.client.compact_threshold():
-        break
-      content = m.get("content") or ""
-      if len(content) > 600 and id(m) not in unread:
-        size -= (len(content) - 400) // 4
-        m["content"] = (
-            content[:400]
-            + "\n[... trimmed to save context; re-read if needed ...]"
-        )
-        cuts += 1
-    if cuts:
-      await self.session.log(f"compaction: trimmed {cuts} old tool outputs")
-      self.client.set_prompt_tokens(messages, self.client.estimate_tokens(messages))
-      if (
-          not force
-          or not self.client.context_window
-          or self.client.prompt_tokens_for(messages) <= self.client.compact_threshold()
-      ):
-        return True
+    # Preserve prefix caching: skip shallow in-place micro-trimming during normal
+    # background compaction on conversations with >=14 messages and jump straight
+    # to a single deep anchored compaction instead.
+    if force or len(messages) < 14:
+      target = tool_msgs if force else tool_msgs[: -self.config.keep_recent_results]
+      for _, m in target:
+        if force and self.client.context_window and size <= self.client.compact_threshold():
+          break
+        content = m.get("content") or ""
+        if len(content) > 600 and id(m) not in unread:
+          size -= (len(content) - 400) // 4
+          m["content"] = (
+              content[:400]
+              + "\n[... trimmed to save context; re-read if needed ...]"
+          )
+          cuts += 1
+      if cuts:
+        await self.session.log(f"compaction: trimmed {cuts} old tool outputs")
+        self.client.set_prompt_tokens(messages, self.client.estimate_tokens(messages))
+        if (
+            not force
+            or not self.client.context_window
+            or self.client.prompt_tokens_for(messages) <= self.client.compact_threshold()
+        ):
+          return True
 
     cut = len(messages) - 6
     while cut > 2 and messages[cut].get("role") == "tool":
