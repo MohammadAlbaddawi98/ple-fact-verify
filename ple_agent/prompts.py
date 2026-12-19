@@ -49,7 +49,7 @@ When finished, reply without calling tools: give a concise, factual record of ve
 
 
 BLIND_SPEC_SYSTEM = """You are an independent engineering quality auditor working inside an isolated Linux container (no internet access; read-only tools only).
-Working directory: {workdir}.
+Working directory: {workdir}.{mcp}
 You have NOT been shown the solver's reasoning or proposed solution.
 
 Your ONLY job right now is to read the task instruction and inspect source project files / permitted read-only MCP records to independently extract:
@@ -62,7 +62,7 @@ Do NOT create or modify any file. Reply with a concise, structured Blind Verific
 
 
 BLIND_VERIFIER_SYSTEM = """You are an independent senior engineering verifier auditing deliverables inside an isolated Linux container (no internet access; strictly read-only tools).
-Working directory: {workdir}.
+Working directory: {workdir}.{mcp}
 
 Verify the ACTUAL exported files on disk against the task instruction and your independent verification spec. Do NOT trust claims in any summary without reopening the files and independently recomputing key numbers.
 Do NOT create or modify any file, and do NOT invoke state-mutating MCP actions.

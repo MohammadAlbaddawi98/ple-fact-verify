@@ -254,6 +254,8 @@ class ToolExecutor:
     self.mcp_direct_functions: list[dict[str, Any]] = []
     self.mcp_use_catalog = False
     self.mcp_prompt_section = ""
+    self.mcp_verifier_prompt_section = ""
+    self._preflight_captured = False
 
   def resolve_path(self, path: str) -> str:
     if path.startswith("/"):
@@ -279,6 +281,7 @@ class ToolExecutor:
       )
     if not self.mcp_map:
       self.mcp_prompt_section = ""
+      self.mcp_verifier_prompt_section = ""
       return ""
     functions = [
         {
@@ -310,12 +313,27 @@ class ToolExecutor:
           " Before invoking any state-mutating MCP action (send, create,"
           " close, update), verify evidence and never duplicate prior actions."
       )
+      ro_count = sum(
+          1
+          for name, (_, t) in self.mcp_map.items()
+          if not self.state.actions.is_mutating_tool(name, t.get("annotations"))
+      )
+      self.mcp_verifier_prompt_section = (
+          f"\n\nRead-only task MCP tools ({ro_count} available as"
+          " `<server>__<tool>`) may be queried to independently verify records"
+          " and state changes."
+          if ro_count
+          else ""
+      )
     else:
       self.mcp_direct_functions = []
       self.mcp_use_catalog = True
       by_server: dict[str, list[str]] = {}
-      for name, (srv, _) in self.mcp_map.items():
+      ro_by_server: dict[str, list[str]] = {}
+      for name, (srv, t) in self.mcp_map.items():
         by_server.setdefault(srv.name, []).append(name)
+        if not self.state.actions.is_mutating_tool(name, t.get("annotations")):
+          ro_by_server.setdefault(srv.name, []).append(name)
       catalog = "\n".join(
           f"- {srv}: {', '.join(names)}" for srv, names in by_server.items()
       )
@@ -323,6 +341,16 @@ class ToolExecutor:
           "\n\nTask MCP servers are available via `mcp_find` (inspect schema)"
           f" and `mcp_call` (invoke):\n{catalog}"
       )
+      if ro_by_server:
+        ro_catalog = "\n".join(
+            f"- {srv}: {', '.join(names)}" for srv, names in ro_by_server.items()
+        )
+        self.mcp_verifier_prompt_section = (
+            "\n\nRead-only task MCP tools are available via `mcp_find` and"
+            f" `mcp_call` (mutating tools are blocked):\n{ro_catalog}"
+        )
+      else:
+        self.mcp_verifier_prompt_section = ""
     return self.mcp_prompt_section
 
   def solver_tools(self, include_state_tools: bool = True) -> list[dict[str, Any]]:
@@ -346,7 +374,10 @@ class ToolExecutor:
         tools += [
             fn
             for fn in self.mcp_direct_functions
-            if not self.state.actions.is_mutating_tool(fn["function"]["name"])
+            if not self.state.actions.is_mutating_tool(
+                fn["function"]["name"],
+                self.mcp_map[fn["function"]["name"]][1].get("annotations"),
+            )
         ]
     return tools
 
@@ -360,6 +391,14 @@ class ToolExecutor:
       if res.get("exit_code") != 0:
         return ""
       data = json.loads((res.get("output") or "").strip().splitlines()[-1])
+      fps = data.get("file_fingerprints")
+      if isinstance(fps, dict):
+        self.state.baseline_files = {
+            str(k): [int(v[0]), int(v[1])]
+            for k, v in fps.items()
+            if isinstance(v, list) and len(v) == 2
+        }
+        self._preflight_captured = True
       pkgs = ", ".join(sorted((data.get("packages") or {}).keys())) or "(none)"
       cli = ", ".join(sorted((data.get("cli_tools") or {}).keys())) or "(none)"
       entries = data.get("entries") or []
@@ -378,10 +417,33 @@ class ToolExecutor:
       await self.session.log(f"preflight skipped: {exc}")
       return ""
 
+  async def discover_modified_deliverables(self) -> list[str]:
+    """Discovers files created or modified since preflight (including via bash)."""
+    if not self._preflight_captured:
+      return []
+    try:
+      cmd = audit.build_discover_command(
+          self.session.workdir, self.state.baseline_files
+      )
+      res = await self.session.exec(cmd, timeout_sec=20)
+      if res.get("exit_code") != 0:
+        return []
+      lines = [ln.strip() for ln in (res.get("output") or "").splitlines() if ln.strip()]
+      if not lines:
+        return []
+      data = json.loads(lines[-1])
+      changed = [str(p) for p in (data.get("changed") or []) if isinstance(p, str)]
+      self.state.update_discovered(changed)
+      return changed
+    except Exception:  # pylint: disable=broad-exception-caught
+      return []
+
   async def run_audit(
-      self, paths: list[str] | None = None
+      self, paths: list[str] | None = None, *, discover: bool = True
   ) -> tuple[dict[str, Any], str]:
     """Executes deterministic reopened-deliverable audit inside the task container."""
+    if paths is None and discover:
+      await self.discover_modified_deliverables()
     raw_paths = paths or self.state.candidate_deliverable_paths()
     resolved = [self.resolve_path(p) for p in raw_paths if p]
     if not resolved:
@@ -391,6 +453,7 @@ class ToolExecutor:
           "warnings": [],
           "files": {},
           "cross_doc_issues": [],
+          "fact_coverage": {},
       }
       self.state.last_audit = empty
       return empty, "Deterministic Export Audit: no candidate deliverable paths recorded yet."
@@ -408,14 +471,38 @@ class ToolExecutor:
     self.state.last_audit = parsed
     return parsed, audit.format_audit_summary(parsed)
 
+  async def compute_deliverable_hashes(
+      self, paths: list[str] | None = None
+  ) -> dict[str, str]:
+    """Computes SHA-256 digests of candidate deliverables for read-only integrity checks."""
+    raw_paths = paths or self.state.candidate_deliverable_paths()
+    resolved = [self.resolve_path(p) for p in raw_paths if p]
+    if not resolved:
+      return {}
+    try:
+      cmd = audit.build_hash_command(resolved)
+      res = await self.session.exec(cmd, timeout_sec=30)
+      if res.get("exit_code") != 0:
+        return {}
+      lines = [ln.strip() for ln in (res.get("output") or "").splitlines() if ln.strip()]
+      if not lines:
+        return {}
+      data = json.loads(lines[-1])
+      digests = data.get("digests")
+      return dict(digests) if isinstance(digests, dict) else {}
+    except Exception:  # pylint: disable=broad-exception-caught
+      return {}
+
   async def take_snapshot(
       self, label: str, paths: list[str] | None = None
   ) -> str:
+    if paths is None:
+      await self.discover_modified_deliverables()
     raw_paths = paths or self.state.candidate_deliverable_paths()
     resolved = [self.resolve_path(p) for p in raw_paths if p]
     if not resolved:
       return "snapshot skipped: no deliverable paths to snapshot"
-    report, summary = await self.run_audit(resolved)
+    report, summary = await self.run_audit(resolved, discover=False)
     snap_id = f"snap_{len(self.state.snapshots) + 1:02d}"
     cmd = audit.build_snapshot_command(
         self.state.scratch_dir, snap_id, resolved
@@ -437,16 +524,27 @@ class ToolExecutor:
         + summary
     )
 
-  async def rollback_snapshot(self, snapshot_id: str | None = None) -> str:
+  async def rollback_snapshot(
+      self,
+      snapshot_id: str | None = None,
+      remove_extra_paths: list[str] | None = None,
+  ) -> str:
     target = snapshot_id or (
         self.state.best_snapshot.snapshot_id if self.state.best_snapshot else ""
     )
     if not target:
       return "error: no snapshot available to roll back to"
-    cmd = audit.build_rollback_command(self.state.scratch_dir, target)
+    cmd = audit.build_rollback_command(
+        self.state.scratch_dir, target, remove_extra_paths=remove_extra_paths
+    )
     res = await self.session.exec(cmd, timeout_sec=30)
     if res.get("exit_code") != 0:
       return f"error: rollback failed: {res.get('output', '')[:400]}"
+    snap_rec = next(
+        (s for s in self.state.snapshots if s.snapshot_id == target), None
+    )
+    if snap_rec is not None:
+      self.state.restore_paths_to_snapshot(snap_rec)
     return f"Rolled back deliverables atomically to snapshot {target}: {res.get('output', '').strip()}"
 
   async def cleanup_scratch(self) -> None:
@@ -589,22 +687,23 @@ class ToolExecutor:
   ) -> str:
     if name not in self.mcp_map:
       return f"error: unknown MCP tool {name!r}; use mcp_find"
-    if read_only and self.state.actions.is_mutating_tool(name):
+    server, t = self.mcp_map[name]
+    annotations = t.get("annotations") if isinstance(t.get("annotations"), dict) else None
+    if read_only and self.state.actions.is_mutating_tool(name, annotations):
       return (
           f"error: MCP tool `{name}` appears state-mutating and is blocked in"
           " read-only verifier mode"
       )
-    dup = self.state.actions.check_duplicate(name, args)
+    dup = self.state.actions.check_duplicate(name, args, annotations)
     if dup is not None:
       return (
           f"[IDEMPOTENCY GUARD] Identical state-mutating MCP call `{name}`"
           f" (sig={dup['signature']}) already succeeded earlier with result:"
           f" {dup['result_preview']}. Skipped to avoid duplicate side effects."
       )
-    server, t = self.mcp_map[name]
     out = await server.call(t["name"], args)
     if not out.startswith("error:"):
-      self.state.actions.record_success(name, args, out)
+      self.state.actions.record_success(name, args, out, annotations)
     return out
 
   async def _bash(self, command: str, timeout_sec: int = 120) -> str:
@@ -634,10 +733,8 @@ class ToolExecutor:
   async def _atomic_write_text(self, resolved: str, content: str) -> int:
     """Writes text atomically via same-directory temp file + POSIX mv."""
     parent = posixpath.dirname(resolved) or "/"
-    base = posixpath.basename(resolved)
-    tmp_path = posixpath.join(
-        parent, f".ple_tmp_{secrets.token_hex(6)}_{base}"
-    )
+    # Short random temp name prevents ENAMETOOLONG on near-255-byte filenames.
+    tmp_path = posixpath.join(parent, f".ple_tmp_{secrets.token_hex(8)}")
     try:
       size = await self.session.write_file(tmp_path, content, append=False)
       res = await self.session.exec(
@@ -645,14 +742,16 @@ class ToolExecutor:
           timeout_sec=30,
       )
       if res.get("exit_code") != 0:
-        await self.session.exec(f"rm -f {shlex.quote(tmp_path)}", timeout_sec=10)
+        if not self.session.cancelled.is_set():
+          await self.session.exec(f"rm -f {shlex.quote(tmp_path)}", timeout_sec=10)
         size = await self.session.write_file(resolved, content, append=False)
       return size
     except Exception:
-      try:
-        await self.session.exec(f"rm -f {shlex.quote(tmp_path)}", timeout_sec=10)
-      except Exception:  # pylint: disable=broad-exception-caught
-        pass
+      if not self.session.cancelled.is_set():
+        try:
+          await self.session.exec(f"rm -f {shlex.quote(tmp_path)}", timeout_sec=10)
+        except Exception:  # pylint: disable=broad-exception-caught
+          pass
       raise
 
   async def _write_file(self, path: str, content: str, append: bool) -> str:

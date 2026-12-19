@@ -16,7 +16,7 @@ Autonomous engineering agent harness for **Physical-Engineering’s Last Exam (P
 ## Configuration (`submission.yaml` `env:`)
 
 - `HARNESS_MODE`: `"fact_verify"` (default), `"simple_review"` (solver + 1 fresh blind review), or `"single"` (solver baseline)
-- `REASONING_EFFORT`: `"default"` (defers to gateway maximum: `XHIGH` on Gemini 4 Neon, `max` on Opus 5.5), or `"low"`, `"medium"`, `"high"`, `"max"`
+- `REASONING_EFFORT`: `"default"` (defers to gateway maximum: `high` on Gemini 4 and gpt-oss, `max` on Claude Opus 5.5 and GLM 5.2), or `"low"`, `"medium"`, `"high"`, `"max"`
 - `MAX_OUTPUT_TOKENS`: `"32000"`
 - `COMPACT_AT_TOKENS`: `"220000"`
 - `MAX_REPAIR_ROUNDS`: `"2"`
@@ -24,6 +24,7 @@ Autonomous engineering agent harness for **Physical-Engineering’s Last Exam (P
 - `BLIND_SPEC_FIRST`: `"1"`
 - `PREFLIGHT_PROBE`: `"1"`
 - `ADAPTIVE_EFFORT`: `"0"`
+- `MAX_TURNS_PER_PHASE`: `"120"` (optional safety cap)
 
 ## Reproduction & Verification Commands
 

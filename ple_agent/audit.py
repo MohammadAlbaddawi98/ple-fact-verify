@@ -1,4 +1,4 @@
-"""Deterministic container preflight, reopened-deliverable export audit, and atomic snapshotting.
+"""Deterministic container preflight, deliverable discovery, export audit, and atomic snapshotting.
 
 All scripts execute inside the task container with zero LLM token cost and
 strictly keep temporary state under `/tmp/.ple_scratch_<sid>`, never inside
@@ -12,28 +12,69 @@ import json
 import shlex
 from typing import Any
 
+# Threshold above which base64 JSON payloads switch from argv[1] to stdin heredoc
+# to avoid Linux's 128 KiB per-argument MAX_ARG_STRLEN limit (E2BIG).
+_ARGV_PAYLOAD_LIMIT = 32768
+
+
+def _python_exec_cmd(script: str, payload_obj: dict[str, Any] | None = None, raw_arg: str | None = None) -> str:
+  """Builds a safe `python3 -c` command passing small payloads via argv and large ones via stdin."""
+  script_b64 = base64.b64encode(script.encode("utf-8")).decode("ascii")
+  runner = f"import base64; exec(base64.b64decode({script_b64!r}).decode())"
+  if payload_obj is not None:
+    payload_b64 = base64.b64encode(
+        json.dumps(payload_obj, ensure_ascii=False).encode("utf-8")
+    ).decode("ascii")
+    if len(payload_b64) <= _ARGV_PAYLOAD_LIMIT:
+      return f"python3 -c {shlex.quote(runner)} {shlex.quote(payload_b64)}"
+    return (
+        f"python3 -c {shlex.quote(runner)} - <<'__PLE_PAYLOAD_EOF__'\n"
+        f"{payload_b64}\n"
+        "__PLE_PAYLOAD_EOF__"
+    )
+  if raw_arg is not None:
+    return f"python3 -c {shlex.quote(runner)} {shlex.quote(raw_arg)}"
+  return f"python3 -c {shlex.quote(runner)}"
+
+
 # Pure-Python container preflight script (bounded depth, entry count, and runtime).
+# Also captures baseline file fingerprints `(size, mtime_ns)` so newly created or
+# modified deliverables produced via `bash` scripts can be discovered automatically.
 _PREFLIGHT_PY = r"""
 import json, os, shutil, sys
 
 workdir = sys.argv[1] if len(sys.argv) > 1 else os.getcwd()
-out = {"workdir": workdir, "entries": [], "python": sys.version.split()[0], "packages": {}, "cli_tools": {}}
+out = {
+    "workdir": workdir,
+    "entries": [],
+    "file_fingerprints": {},
+    "python": sys.version.split()[0],
+    "packages": {},
+    "cli_tools": {},
+}
 
-# Bounded walk of workdir + /filesystem if present
-roots = [workdir]
-if os.path.isdir("/filesystem") and os.path.realpath("/filesystem") != os.path.realpath(workdir):
-    roots.append("/filesystem")
+SKIP_DIRS = {"__pycache__", "node_modules", ".git", ".venv", "venv"}
 
-seen = 0
+roots = []
+seen_real = set()
+for candidate in (workdir, "/app/output", "/filesystem"):
+    if os.path.isdir(candidate):
+        rp = os.path.realpath(candidate)
+        if rp not in seen_real:
+            seen_real.add(rp)
+            roots.append(candidate)
+
+seen_entries = 0
 max_entries = 80
+max_fingerprints = 2000
 for root in roots:
-    if not os.path.exists(root):
-        continue
     base_depth = root.rstrip("/").count("/")
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(d for d in dirnames if not d.startswith(".") and d not in ("__pycache__", "node_modules"))
+        dirnames[:] = sorted(
+            d for d in dirnames if not d.startswith(".") and d not in SKIP_DIRS
+        )
         depth = dirpath.rstrip("/").count("/") - base_depth
-        if depth > 3:
+        if depth > 5:
             dirnames[:] = []
             continue
         for fn in sorted(filenames):
@@ -43,15 +84,17 @@ for root in roots:
             try:
                 st = os.lstat(full)
                 size = st.st_size
+                mtime_ns = st.st_mtime_ns
             except OSError:
                 size = -1
-            out["entries"].append(f"{full} ({size}B)")
-            seen += 1
-            if seen >= max_entries:
-                out["entries"].append("... (truncated at 80 entries)")
-                break
-        if seen >= max_entries:
-            break
+                mtime_ns = 0
+            if len(out["file_fingerprints"]) < max_fingerprints:
+                out["file_fingerprints"][full] = [size, mtime_ns]
+            if depth <= 3 and seen_entries < max_entries:
+                out["entries"].append(f"{full} ({size}B)")
+                seen_entries += 1
+                if seen_entries >= max_entries:
+                    out["entries"].append("... (truncated at 80 entries)")
 
 pkgs = [
     "numpy", "scipy", "pandas", "openpyxl", "xlrd", "docx", "pptx",
@@ -81,21 +124,79 @@ print(json.dumps(out))
 """
 
 
+# Discovers files created or modified under workdir / /app/output / /filesystem
+# since the preflight baseline (catches binary deliverables written by `bash`).
+_DISCOVER_PY = r"""
+import base64, json, os, sys
+
+raw_b64 = sys.stdin.read().strip() if len(sys.argv) > 1 and sys.argv[1] == "-" else sys.argv[1]
+cfg = json.loads(base64.b64decode(raw_b64).decode("utf-8"))
+workdir = cfg.get("workdir") or os.getcwd()
+baseline = cfg.get("baseline") or {}
+
+SKIP_DIRS = {"__pycache__", "node_modules", ".git", ".venv", "venv"}
+roots = []
+seen_real = set()
+for candidate in (workdir, "/app/output", "/filesystem"):
+    if os.path.isdir(candidate):
+        rp = os.path.realpath(candidate)
+        if rp not in seen_real:
+            seen_real.add(rp)
+            roots.append(candidate)
+
+changed = []
+for root in roots:
+    base_depth = root.rstrip("/").count("/")
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(
+            d for d in dirnames if not d.startswith(".") and d not in SKIP_DIRS
+        )
+        depth = dirpath.rstrip("/").count("/") - base_depth
+        if depth > 5:
+            dirnames[:] = []
+            continue
+        for fn in sorted(filenames):
+            if fn.startswith(".") or fn.endswith(".ple_restore_tmp"):
+                continue
+            full = os.path.join(dirpath, fn)
+            try:
+                st = os.lstat(full)
+                fp = [st.st_size, st.st_mtime_ns]
+            except OSError:
+                continue
+            old = baseline.get(full)
+            if old is None or old != fp:
+                changed.append(full)
+                if len(changed) >= 100:
+                    break
+        if len(changed) >= 100:
+            break
+    if len(changed) >= 100:
+        break
+
+print(json.dumps({"ok": True, "changed": changed}))
+"""
+
+
 # Pure-Python deterministic reopened-file export & consistency auditor.
-# Receives JSON payload via base64 argv[1]:
-#   {"paths": [...], "active_facts": [...], "superseded": [...], "scratch_dir": "..."}
+# Receives JSON payload via base64 argv[1] (or stdin when argv[1] == "-"):
+#   {"paths": [...], "active_facts": [...], "superseded": [...]}
 _AUDIT_PY = r"""
 import ast, base64, csv, hashlib, json, math, os, re, shutil, subprocess, sys, tempfile, zipfile
 import xml.etree.ElementTree as ET
 
-payload = json.loads(base64.b64decode(sys.argv[1]).decode("utf-8"))
+raw_b64 = sys.stdin.read().strip() if len(sys.argv) > 1 and sys.argv[1] == "-" else sys.argv[1]
+payload = json.loads(base64.b64decode(raw_b64).decode("utf-8"))
 paths = payload.get("paths") or []
 active_facts = payload.get("active_facts") or []
 superseded = payload.get("superseded") or []
 
 MAX_FILE_BYTES = 95 * 1024 * 1024
-XLSX_ERRORS = ("#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!", "#NULL!")
+XLSX_ERRORS = frozenset({"#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!", "#NULL!"})
 PLACEHOLDER_RE = re.compile(r"\b(TBD|TODO|FIXME|XXX|PLACEHOLDER)\b|\[INSERT\b", re.I)
+GENERIC_VALUES = frozenset({
+    "yes", "no", "true", "false", "ok", "pass", "fail", "none", "null", "n/a", "na",
+})
 
 report = {
     "ok": True,
@@ -103,6 +204,7 @@ report = {
     "warnings": [],
     "files": {},
     "cross_doc_issues": [],
+    "fact_coverage": {},
 }
 
 def add_defect(path, code, msg):
@@ -130,59 +232,139 @@ def check_placeholders(label, text):
         uniq = sorted(set(m if isinstance(m, str) else m[0] for m in matches if m))
         add_warning(label, "PLACEHOLDER_TOKEN", f"Found unresolved placeholder token(s): {uniq[:5]}")
 
+def build_value_regex(val):
+    s = str(val or "").strip()
+    if not s:
+        return None
+    norm_num = s.replace(",", "")
+    if re.fullmatch(r"[+-]?\d+(?:\.\d+)?", norm_num):
+        sign = ""
+        body = norm_num
+        if body[0] in "+-":
+            sign = re.escape(body[0])
+            body = body[1:]
+        if "." in body:
+            int_part, frac_part = body.split(".", 1)
+            frac_stripped = frac_part.rstrip("0")
+        else:
+            int_part, frac_stripped = body, ""
+        # Allow optional comma grouping on integer part (e.g. 2500 or 2,500)
+        if len(int_part) > 3:
+            groups = []
+            rem = int_part
+            while len(rem) > 3:
+                groups.append(rem[-3:])
+                rem = rem[:-3]
+            groups.append(rem)
+            groups.reverse()
+            int_pat = ",?".join(re.escape(g) for g in groups)
+        else:
+            int_pat = re.escape(int_part)
+        if frac_stripped:
+            num_pat = f"{sign}{int_pat}\\.{re.escape(frac_stripped)}0*"
+        else:
+            num_pat = f"{sign}{int_pat}(?:\\.0+)?"
+        return re.compile(r"(?<![A-Za-z0-9.,])" + num_pat + r"(?![A-Za-z0-9]|\.[0-9])")
+    return re.compile(r"(?<![A-Za-z0-9])" + re.escape(s) + r"(?![A-Za-z0-9])")
+
+def is_specific_superseded_value(val):
+    s = str(val or "").strip()
+    if len(s) < 2 or s.lower() in GENERIC_VALUES:
+        return False
+    norm_num = s.replace(",", "")
+    if re.fullmatch(r"[+-]?\d+", norm_num) and len(norm_num.lstrip("+-")) < 3:
+        # Bare 1-2 digit integers like "10" cause false positives on page numbers/lists.
+        return False
+    return True
+
 def audit_xlsx(path, label):
-    info = {"sheets": [], "formula_cells": 0, "stale_formula_caches": 0, "error_cells": []}
+    info = {"sheets": [], "formula_cells": 0, "stale_formula_caches": 0, "blank_if_formulas": 0, "error_cells": []}
     try:
         import openpyxl
-    except Exception:
-        # Fallback: verify valid zip with xl/workbook.xml
+    except ImportError:
         if not zipfile.is_zipfile(path):
             add_defect(label, "CORRUPT_XLSX", "File is not a valid XLSX/ZIP archive")
         return info
+    wb_f = wb_v = None
     try:
-        wb_f = openpyxl.load_workbook(path, data_only=False)
-        wb_v = openpyxl.load_workbook(path, data_only=True)
+        wb_f = openpyxl.load_workbook(path, data_only=False, read_only=True)
+        wb_v = openpyxl.load_workbook(path, data_only=True, read_only=True)
     except Exception as exc:
         add_defect(label, "CORRUPT_XLSX", f"Failed to reopen XLSX: {exc}")
         return info
     text_parts = []
     scanned_cells = 0
     max_cells = 200000
-    for name in wb_f.sheetnames:
-        ws_f, ws_v = wb_f[name], wb_v[name]
-        hidden = getattr(ws_f, "sheet_state", "visible") != "visible"
-        info["sheets"].append({"name": name, "rows": ws_f.max_row, "cols": ws_f.max_column, "hidden": hidden})
-        if hidden:
-            add_warning(label, "HIDDEN_SHEET", f"Sheet '{name}' is hidden ({ws_f.sheet_state})")
-        for r_idx, (row_f, row_v) in enumerate(zip(ws_f.iter_rows(values_only=True), ws_v.iter_rows(values_only=True)), 1):
-            if scanned_cells >= max_cells:
-                add_warning(label, "XLSX_SCAN_CAPPED", f"Cell scan capped at {max_cells} cells")
-                break
-            for c_idx, (vf, vv) in enumerate(zip(row_f, row_v), 1):
-                scanned_cells += 1
-                coord = f"{name}!R{r_idx}C{c_idx}"
-                if isinstance(vf, str) and vf.startswith("="):
-                    info["formula_cells"] += 1
-                    if vv is None:
-                        info["stale_formula_caches"] += 1
-                for val in (vf, vv):
-                    if isinstance(val, str):
-                        if any(err in val for err in XLSX_ERRORS):
-                            info["error_cells"].append(f"{coord}={val}")
-                        text_parts.append(val)
-                    elif isinstance(val, (int, float)):
-                        if isinstance(val, float) and (math.isnan(val) or math.isinf(val)):
-                            info["error_cells"].append(f"{coord}={val}")
+    try:
+        for name in wb_f.sheetnames:
+            ws_f, ws_v = wb_f[name], wb_v[name]
+            hidden = getattr(ws_f, "sheet_state", "visible") != "visible"
+            info["sheets"].append({"name": name, "rows": ws_f.max_row, "cols": ws_f.max_column, "hidden": hidden})
+            if hidden:
+                add_warning(label, "HIDDEN_SHEET", f"Sheet '{name}' is hidden ({ws_f.sheet_state})")
+            for r_idx, (row_f, row_v) in enumerate(zip(ws_f.iter_rows(values_only=True), ws_v.iter_rows(values_only=True)), 1):
+                if scanned_cells >= max_cells:
+                    add_warning(label, "XLSX_SCAN_CAPPED", f"Cell scan capped at {max_cells} cells")
+                    break
+                for c_idx, (vf, vv) in enumerate(zip(row_f, row_v), 1):
+                    scanned_cells += 1
+                    coord = f"{name}!R{r_idx}C{c_idx}"
+                    formula_text = None
+                    if isinstance(vf, str) and vf.startswith("="):
+                        formula_text = vf
+                    elif hasattr(vf, "text") and isinstance(getattr(vf, "text", None), str) and vf.text.startswith("="):
+                        formula_text = vf.text
+                    if formula_text is not None:
+                        info["formula_cells"] += 1
+                        if vv is None:
+                            if '""' in formula_text:
+                                info["blank_if_formulas"] += 1
+                            else:
+                                info["stale_formula_caches"] += 1
+                    # Check exact spreadsheet error values (never substring-match prose or IFERROR formulas)
+                    if isinstance(vv, str):
+                        if vv.strip() in XLSX_ERRORS:
+                            info["error_cells"].append(f"{coord}={vv.strip()}")
+                        text_parts.append(vv)
+                    elif isinstance(vv, (int, float)):
+                        if isinstance(vv, float) and (math.isnan(vv) or math.isinf(vv)):
+                            info["error_cells"].append(f"{coord}={vv}")
                         else:
-                            text_parts.append(str(val))
-    if info["error_cells"]:
-        add_defect(label, "XLSX_FORMULA_ERROR", f"Spreadsheet error values: {info['error_cells'][:8]}")
-    if info["stale_formula_caches"] > 0:
+                            text_parts.append(str(vv))
+                    if formula_text is None:
+                        if isinstance(vf, str):
+                            if vf.strip() in XLSX_ERRORS and f"{coord}={vf.strip()}" not in info["error_cells"]:
+                                info["error_cells"].append(f"{coord}={vf.strip()}")
+                            if vv is None:
+                                text_parts.append(vf)
+                        elif isinstance(vf, (int, float)) and vv is None:
+                            if isinstance(vf, float) and (math.isnan(vf) or math.isinf(vf)):
+                                info["error_cells"].append(f"{coord}={vf}")
+                            else:
+                                text_parts.append(str(vf))
+    finally:
+        for wb in (wb_f, wb_v):
+            if wb is not None:
+                try:
+                    wb.close()
+                except Exception:
+                    pass
+    # If every single formula in the workbook has None cache (even IF(..., "") ones),
+    # the workbook was never recalculated -> flag all of them as stale cache.
+    if info["formula_cells"] > 0 and (
+        info["stale_formula_caches"] > 0
+        or info["blank_if_formulas"] == info["formula_cells"]
+    ):
+        stale_total = info["stale_formula_caches"] + (
+            info["blank_if_formulas"] if info["blank_if_formulas"] == info["formula_cells"] else 0
+        )
         add_defect(
             label,
             "STALE_XLSX_CACHE",
-            f"{info['stale_formula_caches']} of {info['formula_cells']} formula cells have None cached values (recalculate with LibreOffice or populate cached values).",
+            f"{stale_total} of {info['formula_cells']} formula cells have None cached values (recalculate with LibreOffice or populate cached values).",
         )
+    if info["error_cells"]:
+        add_defect(label, "XLSX_FORMULA_ERROR", f"Spreadsheet error values: {info['error_cells'][:8]}")
     joined = " ".join(text_parts)
     extracted_texts[label] = joined[:200000]
     check_placeholders(label, joined)
@@ -191,31 +373,62 @@ def audit_xlsx(path, label):
 def audit_pdf(path, label):
     info = {"pages": 0, "chars": 0}
     with open(path, "rb") as fh:
-        head = fh.read(8)
+        head = fh.read(16)
+        fh.seek(0, os.SEEK_END)
+        fsize = fh.tell()
+        fh.seek(max(0, fsize - 2048))
+        tail = fh.read(2048)
     if not head.startswith(b"%PDF-"):
         add_defect(label, "CORRUPT_PDF", "Missing %PDF- header")
         return info
     text = ""
+    parsed = False
     try:
         import pypdf
-        reader = pypdf.PdfReader(path)
-        info["pages"] = len(reader.pages)
-        text = "\n".join((p.extract_text() or "") for p in reader.pages)
-    except Exception:
+        try:
+            reader = pypdf.PdfReader(path)
+            info["pages"] = len(reader.pages)
+            text = "\n".join((p.extract_text() or "") for p in reader.pages)
+            parsed = True
+        except Exception as exc:
+            add_defect(label, "CORRUPT_PDF", f"pypdf failed to parse PDF: {exc}")
+            return info
+    except ImportError:
+        pass
+    if not parsed:
         try:
             import fitz
-            doc = fitz.open(path)
-            info["pages"] = len(doc)
-            text = "\n".join(page.get_text() for page in doc)
-        except Exception:
-            if shutil.which("pdftotext"):
-                r = subprocess.run(["pdftotext", path, "-"], capture_output=True, text=True, timeout=30)
-                if r.returncode == 0:
-                    text = r.stdout
-                    info["pages"] = max(1, text.count("\x0c") + (1 if text.strip() else 0))
+            try:
+                doc = fitz.open(path)
+                try:
+                    info["pages"] = len(doc)
+                    text = "\n".join(page.get_text() for page in doc)
+                finally:
+                    doc.close()
+                parsed = True
+            except Exception as exc:
+                add_defect(label, "CORRUPT_PDF", f"PyMuPDF failed to parse PDF: {exc}")
+                return info
+        except ImportError:
+            pass
+    if not parsed and shutil.which("pdftotext"):
+        try:
+            r = subprocess.run(["pdftotext", path, "-"], capture_output=True, text=True, timeout=30)
+            if r.returncode == 0:
+                text = r.stdout
+                info["pages"] = max(1, text.count("\x0c") + (1 if text.strip() else 0))
+                parsed = True
+            else:
+                add_defect(label, "CORRUPT_PDF", f"pdftotext failed (rc={r.returncode}): {r.stderr[:200]}")
+                return info
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            add_warning(label, "PDF_TOOL_ERROR", f"pdftotext failed/timed out: {exc}")
+    if not parsed and b"%%EOF" not in tail:
+        add_defect(label, "CORRUPT_PDF", "Truncated PDF: missing %%EOF trailer")
+        return info
     info["chars"] = len(text.strip())
-    if info["pages"] == 0 and info["chars"] == 0:
-        add_warning(label, "PDF_UNEXTRACTED", "Could not verify PDF text/pages (install/tool absent or image-only PDF)")
+    if not parsed and info["pages"] == 0 and info["chars"] == 0:
+        add_warning(label, "PDF_UNEXTRACTED", "Could not verify PDF text/pages (no pypdf/fitz/pdftotext installed)")
     elif info["pages"] > 0 and info["chars"] == 0:
         add_warning(label, "PDF_NO_TEXT", f"PDF has {info['pages']} page(s) but 0 extracted text characters")
     extracted_texts[label] = text[:200000]
@@ -227,20 +440,37 @@ def audit_docx(path, label):
     if not zipfile.is_zipfile(path):
         add_defect(label, "CORRUPT_DOCX", "File is not a valid DOCX/ZIP archive")
         return info
+    try:
+        with zipfile.ZipFile(path, "r") as zf:
+            bad = zf.testzip()
+            if bad is not None:
+                add_defect(label, "CORRUPT_DOCX", f"Corrupt DOCX ZIP member: {bad}")
+                return info
+    except Exception as exc:
+        add_defect(label, "CORRUPT_DOCX", f"Failed to verify DOCX archive: {exc}")
+        return info
     text = ""
+    parsed = False
     try:
         import docx
-        doc = docx.Document(path)
-        parts = [p.text for p in doc.paragraphs if p.text]
-        for tbl in doc.tables:
-            for row in tbl.rows:
-                parts.append(" | ".join(c.text.strip() for c in row.cells))
-        info["paragraphs"] = len(doc.paragraphs)
-        info["tables"] = len(doc.tables)
-        text = "\n".join(parts)
-    except Exception:
         try:
-            with zipfile.ZipFile(path) as zf:
+            doc = docx.Document(path)
+            parts = [p.text for p in doc.paragraphs if p.text]
+            for tbl in doc.tables:
+                for row in tbl.rows:
+                    parts.append(" | ".join(c.text.strip() for c in row.cells))
+            info["paragraphs"] = len(doc.paragraphs)
+            info["tables"] = len(doc.tables)
+            text = "\n".join(parts)
+            parsed = True
+        except Exception as exc:
+            add_defect(label, "CORRUPT_DOCX", f"python-docx failed to open DOCX: {exc}")
+            return info
+    except ImportError:
+        pass
+    if not parsed:
+        try:
+            with zipfile.ZipFile(path, "r") as zf:
                 xml_bytes = zf.read("word/document.xml")
             root = ET.fromstring(xml_bytes)
             text = " ".join(t.strip() for t in root.itertext() if t and t.strip())
@@ -256,7 +486,8 @@ def audit_docx(path, label):
 
 def audit_json(path, label):
     try:
-        raw = open(path, "r", encoding="utf-8").read()
+        with open(path, "r", encoding="utf-8") as fh:
+            raw = fh.read()
         def bad_const(c):
             raise ValueError(f"non-standard JSON constant {c}")
         json.loads(raw, parse_constant=bad_const)
@@ -269,7 +500,8 @@ def audit_json(path, label):
 
 def audit_csv(path, label):
     try:
-        raw = open(path, "r", encoding="utf-8-sig", newline="").read()
+        with open(path, "r", encoding="utf-8-sig", newline="") as fh:
+            raw = fh.read()
         rows = list(csv.reader(raw.splitlines()))
         if not rows:
             add_defect(label, "EMPTY_CSV", "CSV has 0 rows")
@@ -282,30 +514,56 @@ def audit_csv(path, label):
 
 def audit_py(path, label):
     try:
-        src = open(path, "r", encoding="utf-8").read()
+        with open(path, "r", encoding="utf-8") as fh:
+            src = fh.read()
         ast.parse(src, filename=path)
         extracted_texts[label] = src[:200000]
         return {"syntax_ok": True, "lines": len(src.splitlines())}
     except SyntaxError as exc:
         add_defect(label, "PYTHON_SYNTAX_ERROR", f"Syntax error line {exc.lineno}: {exc.msg}")
         return {"syntax_ok": False}
+    except (UnicodeDecodeError, ValueError, OSError) as exc:
+        add_defect(label, "CORRUPT_PYTHON", f"Unreadable Python file: {exc}")
+        return {"syntax_ok": False}
+
+def audit_xml(path, label):
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            raw = fh.read()
+        ET.fromstring(raw)
+        extracted_texts[label] = raw[:200000]
+        check_placeholders(label, raw)
+        return {"valid": True, "chars": len(raw)}
+    except Exception as exc:
+        add_defect(label, "INVALID_XML", f"XML parse error: {exc}")
+        return {"valid": False}
 
 def audit_ifc(path, label):
     info = {}
     with open(path, "rb") as fh:
         head = fh.read(256).decode("ascii", "replace")
+        fh.seek(0, os.SEEK_END)
+        fsize = fh.tell()
+        fh.seek(max(0, fsize - 1024))
+        tail = fh.read(1024).decode("ascii", "replace")
     if "ISO-10303-21" not in head:
         add_defect(label, "INVALID_IFC", "Missing ISO-10303-21 STEP header")
+        return info
+    if "END-ISO-10303-21" not in tail:
+        add_defect(label, "TRUNCATED_IFC", "Missing END-ISO-10303-21 STEP footer (file appears truncated)")
         return info
     try:
         import ifcopenshell
         model = ifcopenshell.open(path)
         info["schema"] = model.schema
-        info["entities"] = len(list(model))
+        try:
+            info["entities"] = len(model)
+        except TypeError:
+            info["entities"] = sum(1 for _ in model)
         if info["entities"] == 0:
             add_defect(label, "EMPTY_IFC", "IFC file contains 0 entities")
     except ImportError:
-        info["note"] = "ifcopenshell not installed; header checked"
+        info["note"] = "ifcopenshell not installed; STEP header and footer verified"
     except Exception as exc:
         add_defect(label, "CORRUPT_IFC", f"ifcopenshell failed to open IFC: {exc}")
     return info
@@ -321,9 +579,16 @@ def audit_dxf(path, label):
         if info["entities"] == 0:
             add_defect(label, "EMPTY_DXF", "DXF modelspace contains 0 entities")
     except ImportError:
-        raw = open(path, "r", encoding="utf-8", errors="replace").read(4096)
-        if "SECTION" not in raw:
+        with open(path, "rb") as fh:
+            head = fh.read(4096).decode("utf-8", errors="replace")
+            fh.seek(0, os.SEEK_END)
+            fsize = fh.tell()
+            fh.seek(max(0, fsize - 1024))
+            tail = fh.read(1024).decode("utf-8", errors="replace")
+        if "SECTION" not in head:
             add_defect(label, "INVALID_DXF", "Missing DXF SECTION marker")
+        elif "EOF" not in tail:
+            add_defect(label, "TRUNCATED_DXF", "Missing DXF EOF footer (file appears truncated)")
     except Exception as exc:
         add_defect(label, "CORRUPT_DXF", f"ezdxf failed to open DXF: {exc}")
     return info
@@ -342,14 +607,17 @@ def audit_single_file(path, label, depth=0):
         return audit_csv(path, label)
     if ext == ".py":
         return audit_py(path, label)
+    if ext == ".xml":
+        return audit_xml(path, label)
     if ext == ".ifc":
         return audit_ifc(path, label)
     if ext == ".dxf":
         return audit_dxf(path, label)
     if ext == ".zip" and depth == 0:
         return audit_zip(path, label)
-    if ext in (".md", ".txt", ".yaml", ".yml", ".html", ".xml"):
-        raw = open(path, "r", encoding="utf-8", errors="replace").read()
+    if ext in (".md", ".txt", ".yaml", ".yml", ".html"):
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            raw = fh.read()
         extracted_texts[label] = raw[:200000]
         check_placeholders(label, raw)
         return {"chars": len(raw)}
@@ -409,12 +677,16 @@ for p in paths:
         report["files"][p] = {"exists": True, "symlink": True}
         continue
     if os.path.isdir(p):
-        # Audit all regular files directly inside directory
         children = []
-        for dp, _, fns in os.walk(p):
+        for dp, dnames, fns in os.walk(p):
+            dnames[:] = sorted(d for d in dnames if not d.startswith(".") and d not in ("__pycache__", ".git"))
             for fn in sorted(fns):
+                if fn.startswith("."):
+                    continue
                 full = os.path.join(dp, fn)
-                if not os.path.islink(full):
+                if os.path.islink(full):
+                    add_defect(full, "SYMLINK_FORBIDDEN", "Symlink inside deliverable directory; graders score task 0")
+                else:
                     children.append(full)
         report["files"][p] = {"exists": True, "is_dir": True, "file_count": len(children)}
         if not children:
@@ -429,32 +701,55 @@ for p in paths:
                 audit_single_file(c, c, depth=0)
         continue
     st = os.stat(p)
-    entry = {"exists": True, "size": st.st_size, "sha256": sha256_file(p)}
+    entry = {"exists": True, "size": st.st_size}
     if st.st_size == 0:
         add_defect(p, "EMPTY_FILE", "File is 0 bytes")
     elif st.st_size > MAX_FILE_BYTES:
         add_defect(p, "OVER_SIZE_LIMIT", f"File exceeds 95 MiB ({st.st_size}B)")
     else:
+        entry["sha256"] = sha256_file(p)
         entry["details"] = audit_single_file(p, p, depth=0)
     report["files"][p] = entry
 
-# Cross-document check: flag any superseded/obsolete revision values that still
-# appear verbatim as distinct tokens in delivered files without the updated value.
+# Cross-document check 1: flag superseded/obsolete revision values that still
+# appear in delivered files (including comma/decimal variants like 2,500 or 2500.0).
 for sup in superseded:
     old_val = str(sup.get("old_value") or "").strip()
     new_val = str(sup.get("new_value") or "").strip()
-    if len(old_val) < 2 or old_val == new_val:
+    if old_val == new_val or not is_specific_superseded_value(old_val):
         continue
-    old_pat = re.compile(r"(?<![A-Za-z0-9.])" + re.escape(old_val) + r"(?![A-Za-z0-9.])")
-    new_pat = re.compile(r"(?<![A-Za-z0-9.])" + re.escape(new_val) + r"(?![A-Za-z0-9.])") if new_val else None
+    old_pat = build_value_regex(old_val)
+    new_pat = build_value_regex(new_val) if new_val else None
+    if old_pat is None:
+        continue
     for label, txt in extracted_texts.items():
-        if old_pat.search(txt) and (new_pat is None or not new_pat.search(txt)):
+        if not old_pat.search(txt):
+            continue
+        if new_pat is None or not new_pat.search(txt):
             msg = (
                 f"Deliverable '{label}' contains superseded value '{old_val}' for '{sup.get('key')}'"
                 f" (old rev={sup.get('old_revision')}) without updated value '{new_val}' (new rev={sup.get('new_revision')})."
             )
             report["cross_doc_issues"].append(msg)
             add_defect(label, "STALE_REVISION_VALUE", msg)
+        else:
+            msg = (
+                f"Deliverable '{label}' mentions both superseded value '{old_val}' and updated value '{new_val}'"
+                f" for '{sup.get('key')}'; verify old value appears only in revision history, not conclusions."
+            )
+            add_warning(label, "POSSIBLE_STALE_REVISION_VALUE", msg)
+
+# Cross-document check 2: record where verified active facts appear across deliverables.
+for af in active_facts[:40]:
+    val = str(af.get("value") or "").strip()
+    key = str(af.get("key") or "").strip()
+    if not key or not is_specific_superseded_value(val):
+        continue
+    pat = build_value_regex(val)
+    if pat is None:
+        continue
+    found_in = [label for label, txt in extracted_texts.items() if pat.search(txt)]
+    report["fact_coverage"][f"{key}={val}"] = found_in
 
 print(json.dumps(report))
 """
@@ -462,12 +757,15 @@ print(json.dumps(report))
 
 def build_preflight_command(workdir: str) -> str:
   """Returns a safe bash command running the bounded preflight inventory."""
-  script_b64 = base64.b64encode(_PREFLIGHT_PY.encode("utf-8")).decode("ascii")
-  return (
-      "python3 -c "
-      + shlex.quote(f"import base64; exec(base64.b64decode({script_b64!r}).decode())")
-      + " "
-      + shlex.quote(workdir)
+  return _python_exec_cmd(_PREFLIGHT_PY, raw_arg=workdir)
+
+
+def build_discover_command(
+    workdir: str, baseline: dict[str, list[int]]
+) -> str:
+  """Returns a safe bash command discovering newly created/modified deliverables."""
+  return _python_exec_cmd(
+      _DISCOVER_PY, payload_obj={"workdir": workdir, "baseline": baseline}
   )
 
 
@@ -482,16 +780,7 @@ def build_audit_command(
       "active_facts": active_facts or [],
       "superseded": superseded or [],
   }
-  payload_b64 = base64.b64encode(
-      json.dumps(payload, ensure_ascii=False).encode("utf-8")
-  ).decode("ascii")
-  script_b64 = base64.b64encode(_AUDIT_PY.encode("utf-8")).decode("ascii")
-  return (
-      "python3 -c "
-      + shlex.quote(f"import base64; exec(base64.b64decode({script_b64!r}).decode())")
-      + " "
-      + shlex.quote(payload_b64)
-  )
+  return _python_exec_cmd(_AUDIT_PY, payload_obj=payload)
 
 
 def parse_audit_output(stdout: str) -> dict[str, Any]:
@@ -515,6 +804,7 @@ def parse_audit_output(stdout: str) -> dict[str, Any]:
       "warnings": [],
       "files": {},
       "cross_doc_issues": [],
+      "fact_coverage": {},
   }
 
 
@@ -545,66 +835,177 @@ def format_audit_summary(report: dict[str, Any]) -> str:
 def build_snapshot_command(
     scratch_dir: str, snapshot_id: str, paths: list[str]
 ) -> str:
-  """Snapshots regular deliverable files into `/tmp` scratch outside deliverable dirs."""
-  payload = {"scratch_dir": scratch_dir, "snapshot_id": snapshot_id, "paths": paths}
-  payload_b64 = base64.b64encode(json.dumps(payload).encode("utf-8")).decode("ascii")
+  """Snapshots regular deliverable files (expanding directories) into `/tmp` scratch."""
   py = r"""
 import base64, hashlib, json, os, shutil, sys
-cfg = json.loads(base64.b64decode(sys.argv[1]).decode())
+raw_b64 = sys.stdin.read().strip() if len(sys.argv) > 1 and sys.argv[1] == "-" else sys.argv[1]
+cfg = json.loads(base64.b64decode(raw_b64).decode("utf-8"))
 dest_root = os.path.join(cfg["scratch_dir"], "snapshots", cfg["snapshot_id"])
 os.makedirs(dest_root, exist_ok=True)
+
+SKIP_DIRS = {"__pycache__", "node_modules", ".git", ".venv", "venv"}
+MAX_SNAP_FILES = 200
+MAX_SNAP_BYTES = 256 * 1024 * 1024
+
+targets = []
+seen = set()
+for p in cfg["paths"]:
+    if os.path.islink(p):
+        continue
+    if os.path.isfile(p):
+        if p not in seen:
+            seen.add(p)
+            targets.append(p)
+    elif os.path.isdir(p):
+        for dp, dnames, fns in os.walk(p):
+            dnames[:] = sorted(d for d in dnames if not d.startswith(".") and d not in SKIP_DIRS)
+            for fn in sorted(fns):
+                if fn.startswith(".") or fn.endswith(".ple_restore_tmp"):
+                    continue
+                full = os.path.join(dp, fn)
+                if not os.path.islink(full) and os.path.isfile(full) and full not in seen:
+                    seen.add(full)
+                    targets.append(full)
+                    if len(targets) >= MAX_SNAP_FILES:
+                        break
+            if len(targets) >= MAX_SNAP_FILES:
+                break
+
 saved = []
-for idx, p in enumerate(cfg["paths"]):
-    if os.path.isfile(p) and not os.path.islink(p):
-        blob = f"{idx:03d}_{hashlib.sha256(p.encode('utf-8')).hexdigest()[:16]}.bak"
-        dst = os.path.join(dest_root, blob)
-        shutil.copy2(p, dst)
-        saved.append({"path": p, "blob": blob})
-with open(os.path.join(dest_root, "_manifest.json"), "w") as fh:
+total_bytes = 0
+for idx, p in enumerate(targets[:MAX_SNAP_FILES]):
+    try:
+        sz = os.path.getsize(p)
+    except OSError:
+        continue
+    if total_bytes + sz > MAX_SNAP_BYTES:
+        continue
+    blob = f"{idx:03d}_{hashlib.sha256(p.encode('utf-8')).hexdigest()[:16]}.bak"
+    dst = os.path.join(dest_root, blob)
+    shutil.copy2(p, dst)
+    total_bytes += sz
+    saved.append({"path": p, "blob": blob})
+
+with open(os.path.join(dest_root, "_manifest.json"), "w", encoding="utf-8") as fh:
     json.dump({"saved": saved}, fh)
 print(json.dumps({"ok": True, "saved": [s["path"] for s in saved]}))
 """
-  py_b64 = base64.b64encode(py.encode("utf-8")).decode("ascii")
-  return (
-      "python3 -c "
-      + shlex.quote(f"import base64; exec(base64.b64decode({py_b64!r}).decode())")
-      + " "
-      + shlex.quote(payload_b64)
+  return _python_exec_cmd(
+      py,
+      payload_obj={
+          "scratch_dir": scratch_dir,
+          "snapshot_id": snapshot_id,
+          "paths": paths,
+      },
   )
 
 
-def build_rollback_command(scratch_dir: str, snapshot_id: str) -> str:
-  """Atomically restores snapshotted deliverables via temp-file + os.replace."""
-  payload = {"scratch_dir": scratch_dir, "snapshot_id": snapshot_id}
-  payload_b64 = base64.b64encode(json.dumps(payload).encode("utf-8")).decode("ascii")
+def build_rollback_command(
+    scratch_dir: str,
+    snapshot_id: str,
+    remove_extra_paths: list[str] | None = None,
+) -> str:
+  """Atomically restores snapshotted deliverables and removes failed-repair extra files."""
   py = r"""
 import base64, json, os, shutil, sys
-cfg = json.loads(base64.b64decode(sys.argv[1]).decode())
+raw_b64 = sys.stdin.read().strip() if len(sys.argv) > 1 and sys.argv[1] == "-" else sys.argv[1]
+cfg = json.loads(base64.b64decode(raw_b64).decode("utf-8"))
 src_root = os.path.join(cfg["scratch_dir"], "snapshots", cfg["snapshot_id"])
 manifest = os.path.join(src_root, "_manifest.json")
 if not os.path.isfile(manifest):
     print(json.dumps({"ok": False, "error": "snapshot not found"}))
     sys.exit(1)
-saved = json.loads(open(manifest).read()).get("saved") or []
+with open(manifest, "r", encoding="utf-8") as fh:
+    saved = json.loads(fh.read()).get("saved") or []
+saved_paths = set()
 restored = []
 for entry in saved:
     p, blob = entry["path"], entry["blob"]
+    saved_paths.add(p)
     src = os.path.join(src_root, blob)
     if os.path.isfile(src):
         os.makedirs(os.path.dirname(p) or "/", exist_ok=True)
         tmp = p + ".ple_restore_tmp"
-        shutil.copy2(src, tmp)
-        os.replace(tmp, p)
-        restored.append(p)
-print(json.dumps({"ok": True, "restored": restored}))
+        try:
+            shutil.copy2(src, tmp)
+            os.replace(tmp, p)
+            restored.append(p)
+        except Exception:
+            try:
+                if os.path.lexists(tmp):
+                    os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+removed = []
+for extra in cfg.get("remove_extra_paths") or []:
+    if extra in saved_paths or not extra:
+        continue
+    if os.path.islink(extra) or os.path.isfile(extra):
+        try:
+            os.unlink(extra)
+            removed.append(extra)
+        except OSError:
+            pass
+print(json.dumps({"ok": True, "restored": restored, "removed": removed}))
 """
-  py_b64 = base64.b64encode(py.encode("utf-8")).decode("ascii")
-  return (
-      "python3 -c "
-      + shlex.quote(f"import base64; exec(base64.b64decode({py_b64!r}).decode())")
-      + " "
-      + shlex.quote(payload_b64)
+  return _python_exec_cmd(
+      py,
+      payload_obj={
+          "scratch_dir": scratch_dir,
+          "snapshot_id": snapshot_id,
+          "remove_extra_paths": remove_extra_paths or [],
+      },
   )
+
+
+def build_hash_command(paths: list[str]) -> str:
+  """Returns SHA-256 digests of regular files (expanding dirs) for read-only integrity checks."""
+  py = r"""
+import base64, hashlib, json, os, sys
+raw_b64 = sys.stdin.read().strip() if len(sys.argv) > 1 and sys.argv[1] == "-" else sys.argv[1]
+cfg = json.loads(base64.b64decode(raw_b64).decode("utf-8"))
+SKIP_DIRS = {"__pycache__", "node_modules", ".git", ".venv", "venv"}
+MAX_HASH_BYTES = 95 * 1024 * 1024
+digests = {}
+def hash_one(p):
+    try:
+        st = os.lstat(p)
+    except OSError:
+        digests[p] = "MISSING"
+        return
+    if os.path.islink(p):
+        digests[p] = "SYMLINK:" + os.readlink(p)
+        return
+    if st.st_size > MAX_HASH_BYTES:
+        digests[p] = f"LARGE:{st.st_size}:{st.st_mtime_ns}"
+        return
+    h = hashlib.sha256()
+    with open(p, "rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    digests[p] = h.hexdigest()
+
+for p in cfg.get("paths") or []:
+    if os.path.isdir(p) and not os.path.islink(p):
+        for dp, dnames, fns in os.walk(p):
+            dnames[:] = sorted(d for d in dnames if not d.startswith(".") and d not in SKIP_DIRS)
+            for fn in sorted(fns):
+                if fn.startswith("."):
+                    continue
+                hash_one(os.path.join(dp, fn))
+                if len(digests) >= 200:
+                    break
+            if len(digests) >= 200:
+                break
+    else:
+        hash_one(p)
+print(json.dumps({"ok": True, "digests": digests}))
+"""
+  return _python_exec_cmd(py, payload_obj={"paths": paths})
 
 
 def build_cleanup_command(scratch_dir: str) -> str:

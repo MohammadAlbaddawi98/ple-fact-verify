@@ -257,7 +257,7 @@ class WorkflowRunner:
       )
 
     final_audit, _ = await self.tools.run_audit()
-    return self._apply_factual_delivery_guard(
+    return await self._apply_factual_delivery_guard(
         summary or self.session.final_message, final_audit
     )
 
@@ -281,6 +281,7 @@ class WorkflowRunner:
     # Step 1 (optional blind spec): extract hard gates BEFORE seeing solver output.
     blind_spec = ""
     verifier_tools = self.tools.verifier_tools()
+    verifier_mcp = self.tools.mcp_verifier_prompt_section
     if (
         self.config.mode == "fact_verify"
         and self.config.blind_spec_first
@@ -295,7 +296,8 @@ class WorkflowRunner:
           {
               "role": "system",
               "content": prompts.BLIND_SPEC_SYSTEM.format(
-                  workdir=self.session.workdir
+                  workdir=self.session.workdir,
+                  mcp=verifier_mcp,
               ),
           },
           {
@@ -333,6 +335,7 @@ class WorkflowRunner:
           if self.total_budget is None
           else max(self.finish_margin, min(self.total_budget * 0.08, 900.0))
       )
+      pre_verify_hashes = await self.tools.compute_deliverable_hashes()
       review_prompt_parts = [f"## Task Instruction\n{self.session.instruction}"]
       if blind_spec:
         review_prompt_parts.append(
@@ -353,7 +356,8 @@ class WorkflowRunner:
           {
               "role": "system",
               "content": prompts.BLIND_VERIFIER_SYSTEM.format(
-                  workdir=self.session.workdir
+                  workdir=self.session.workdir,
+                  mcp=verifier_mcp,
               ),
           },
           {"role": "user", "content": "\n\n".join(review_prompt_parts)},
@@ -366,6 +370,18 @@ class WorkflowRunner:
           read_only=True,
           update_final=False,
       )
+      # Guard read-only verifier integrity: if verifier altered deliverables via
+      # bash despite instructions, immediately restore from best snapshot.
+      if pre_verify_hashes and self.state.best_snapshot is not None:
+        post_verify_hashes = await self.tools.compute_deliverable_hashes()
+        if post_verify_hashes and post_verify_hashes != pre_verify_hashes:
+          rb = await self.tools.rollback_snapshot(
+              self.state.best_snapshot.snapshot_id
+          )
+          await self.session.log(
+              f"VERIFIER READ-ONLY GUARD: restored mutated deliverables. {rb}"
+          )
+
       assessment = parse_verifier_verdict(verdict_text)
       await self.session.log(
           f"verifier round {round_idx + 1}: passed={assessment.passed}"
@@ -388,6 +404,7 @@ class WorkflowRunner:
       # Record pre-repair defect baseline so we can roll back on regression.
       pre_hard_defects = len(audit_report.get("hard_defects") or [])
       pre_snap = self.state.best_snapshot
+      pre_paths = set(self.state.candidate_deliverable_paths())
 
       repair_msg = prompts.REPAIR_PROMPT_TEMPLATE.format(
           verdict=verdict_text or "(see deterministic export audit)",
@@ -407,14 +424,23 @@ class WorkflowRunner:
 
       # Automatic rollback guard: if repair regressed deterministic hard checks
       # (e.g., corrupted a file, dropped a deliverable, introduced formula errors),
-      # restore the best previous valid snapshot atomically!
+      # restore the best previous valid snapshot atomically, clean up newly
+      # created broken files, and restore pre-repair final_message!
       if pre_snap is not None and post_hard_defects > pre_hard_defects:
-        rb_msg = await self.tools.rollback_snapshot(pre_snap.snapshot_id)
+        extra_created = [
+            p
+            for p in self.state.candidate_deliverable_paths()
+            if p not in pre_paths
+        ]
+        rb_msg = await self.tools.rollback_snapshot(
+            pre_snap.snapshot_id, remove_extra_paths=extra_created
+        )
+        self.session.final_message = summary
         await self.session.log(
             f"ROLLBACK triggered: repair increased hard export defects"
             f" ({pre_hard_defects} -> {post_hard_defects}). {rb_msg}"
         )
-        audit_report, audit_summary = await self.tools.run_audit()
+        audit_report, audit_summary = await self.tools.run_audit(discover=False)
         break
 
       summary = new_summary or summary
@@ -434,14 +460,23 @@ class WorkflowRunner:
       read_only: bool,
       update_final: bool,
   ) -> str:
-    """Runs a streaming tool-calling loop with compaction and deadline wrap-up."""
-    nudges, head = 0, ""
+    """Runs a streaming tool-calling loop with compaction, turn cap, and deadline wrap-up."""
+    nudges, head, turns = 0, "", 0
     while True:
       left = self.session.time_left()
       if left is not None and left < reserve_sec:
         return await self._wrap_up(
             messages, tools, role=role, reason="Time for this phase is up.", update_final=update_final
         )
+      if turns >= self.config.max_turns_per_phase:
+        return await self._wrap_up(
+            messages,
+            tools,
+            role=role,
+            reason=f"Phase turn limit ({self.config.max_turns_per_phase}) reached.",
+            update_final=update_final,
+        )
+      turns += 1
       try:
         reply = await self.client.complete(
             messages,
@@ -515,7 +550,7 @@ class WorkflowRunner:
             f"\n[{step_left} min left in phase; {total_left} min total]"
         )
 
-      if self.client.prompt_tokens > self.client.compact_threshold():
+      if self.client.prompt_tokens_for(messages) > self.client.compact_threshold():
         await self._compact(messages, tools=tools, force=False)
 
   async def _wrap_up(
@@ -574,7 +609,7 @@ class WorkflowRunner:
     cuts = 0
     size = max(
         self.client.estimate_tokens(messages),
-        self.client.prompt_tokens if force else 0,
+        self.client.prompt_tokens_for(messages) if force else 0,
     )
     target = tool_msgs if force else tool_msgs[: -self.config.keep_recent_results]
     for _, m in target:
@@ -590,11 +625,11 @@ class WorkflowRunner:
         cuts += 1
     if cuts:
       await self.session.log(f"compaction: trimmed {cuts} old tool outputs")
-      self.client.prompt_tokens = self.client.estimate_tokens(messages)
+      self.client.set_prompt_tokens(messages, self.client.estimate_tokens(messages))
       if (
           not force
           or not self.client.context_window
-          or self.client.prompt_tokens <= self.client.compact_threshold()
+          or self.client.prompt_tokens_for(messages) <= self.client.compact_threshold()
       ):
         return True
 
@@ -604,6 +639,7 @@ class WorkflowRunner:
     if cut < 10:
       return bool(cuts)
 
+    notes_text = ""
     try:
       notes_reply = await self.client.stream_once(
           messages[:cut] + [{"role": "user", "content": prompts.COMPACTION_SUMMARY_PROMPT}],
@@ -612,14 +648,23 @@ class WorkflowRunner:
           reserve_sec=self.finish_margin,
           role="wrap_up",
       )
+      await self.client.record_usage(notes_reply, messages[:cut])
+      if notes_reply.finish is not None:
+        notes_text = visible_text(notes_reply.text)
     except Exception as exc:  # pylint: disable=broad-exception-caught
       await self.session.log(f"compaction notes failed: {str(exc)[:180]}")
-      return bool(cuts)
 
-    await self.client.record_usage(notes_reply, messages[:cut])
-    notes_text = visible_text(notes_reply.text)
-    if notes_reply.finish is None or not notes_text:
-      return bool(cuts)
+    if not notes_text:
+      if not force:
+        return bool(cuts)
+      # Emergency deterministic compaction fallback on forced context overflow:
+      # preserve the task instruction, structured Fact Ledger/Checklist anchor,
+      # and recent turns starting at a safe non-tool boundary so 400 cannot crash.
+      notes_text = (
+          "(Earlier turns compacted deterministically to recover from context"
+          " window overflow; rely on the preserved state below and re-read"
+          " files on disk as needed.)"
+      )
     anchor = self.state.render_compaction_anchor()
     messages[:] = (
         messages[:2]
@@ -633,14 +678,31 @@ class WorkflowRunner:
         + messages[cut:]
     )
     await self.session.log(f"compaction: replaced {cut - 2} messages with anchored notes")
-    self.client.prompt_tokens = self.client.estimate_tokens(messages)
+    self.client.set_prompt_tokens(messages, self.client.estimate_tokens(messages))
     return True
 
-  def _apply_factual_delivery_guard(
+  async def _apply_factual_delivery_guard(
       self, summary: str, audit_report: dict[str, Any]
   ) -> str:
     """Appends an objective on-disk verification block so missing files are never misreported."""
-    files = audit_report.get("files") or {}
+    files = dict(audit_report.get("files") or {})
+    # Also verify any container deliverable path explicitly claimed as written
+    # in `summary` (catches hallucinated deliverables even without record_requirement).
+    claimed_paths: list[str] = []
+    if summary and not self.session.cancelled.is_set():
+      claim_re = re.compile(
+          r"(?:wrote|written|created|saved|delivered|exported|generated|produced)"
+          r"[^.\n]{0,60}?(`?/(?:app|filesystem)/[A-Za-z0-9_./-]+[A-Za-z0-9_-]`?)",
+          re.I,
+      )
+      for m in claim_re.finditer(summary):
+        p = m.group(1).strip("`.,:;)'\"")
+        if p and p not in files and p not in claimed_paths:
+          claimed_paths.append(p)
+      if claimed_paths:
+        extra_rep, _ = await self.tools.run_audit(claimed_paths[:15], discover=False)
+        for p, info in (extra_rep.get("files") or {}).items():
+          files.setdefault(p, info)
     if not files:
       return summary or "Task completed."
     missing = [p for p, info in files.items() if not info.get("exists")]

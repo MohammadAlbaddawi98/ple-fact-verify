@@ -50,6 +50,7 @@ class Config:
   max_tools: int
   keep_recent_results: int
   loop_repeat_limit: int
+  max_turns_per_phase: int
   log_level: str
 
   @classmethod
@@ -84,6 +85,7 @@ class Config:
         max_tools=128,
         keep_recent_results=12,
         loop_repeat_limit=_int_env("LOOP_REPEAT_LIMIT", 4, 2, 10),
+        max_turns_per_phase=_int_env("MAX_TURNS_PER_PHASE", 120, 10, 500),
         log_level=os.environ.get("LOG_LEVEL", "info").strip().lower(),
     )
 
@@ -95,13 +97,23 @@ class Config:
   def is_gemini(self) -> bool:
     return "gemini" in self.model_name.lower()
 
+  @property
+  def supports_reasoning_effort(self) -> bool:
+    low = self.model_name.lower()
+    return any(k in low for k in ("claude", "gemini", "glm", "gpt", "deepseek"))
+
   def effort_for_role(self, role: str) -> str | None:
     """Returns reasoning_effort value to send, or None to defer to gateway max."""
-    if self.adaptive_effort and role in ("wrap_up", "blind_spec"):
+    if (
+        self.adaptive_effort
+        and self.supports_reasoning_effort
+        and role in ("wrap_up", "blind_spec")
+    ):
       return "medium"
     if self.reasoning_effort == "default":
-      # Omitting reasoning_effort lets the evaluation gateway inject each
-      # model's true maximum (e.g., XHIGH on Gemini 4 Neon, max on Opus 5.5).
+      # Omitting reasoning_effort lets the evaluation gateway / kit model_proxy
+      # inject each model's maximum (`high` on Gemini 4 & gpt-oss, `max` on
+      # Claude Opus 5.5 & GLM 5.2; omitted for Gemma/Llama).
       return None
     # Gemini 4 refuses `max` on OpenAI-compatible routes; clamp to `high`.
     if self.is_gemini and self.reasoning_effort == "max":

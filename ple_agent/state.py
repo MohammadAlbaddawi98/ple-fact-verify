@@ -236,13 +236,136 @@ class FactLedger:
     return "\n".join(lines)
 
 
-# Heuristic patterns identifying MCP tools that mutate external simulated state
-# (sending emails, creating/closing work packages, updating tickets/calendar).
-MUTATING_MCP_RE = re.compile(
-    r"(send|reply|forward|create|delete|remove|update|edit|post|submit|close|"
-    r"open|approve|reject|schedule|book|issue|publish|assign|write|put|patch)",
-    re.I,
-)
+# Token-level verb sets for identifying state-mutating vs. read-only MCP tools.
+# Always inspect the bare tool name (after `<server>__`) and MCP annotations
+# so server prefixes like `openproject__` or nouns like `workbook`/`output`/
+# `schedule`/`issue` never misclassify read-only tools.
+READ_ONLY_MCP_VERBS = frozenset({
+    "get",
+    "list",
+    "read",
+    "search",
+    "find",
+    "fetch",
+    "show",
+    "describe",
+    "view",
+    "query",
+    "lookup",
+    "check",
+    "inspect",
+    "count",
+    "head",
+    "stat",
+    "info",
+    "preview",
+    "download",
+    "ping",
+    "health",
+    "whoami",
+    "exists",
+    "diff",
+    "validate",
+    "verify",
+    "audit",
+    "browse",
+    "export",
+})
+
+MUTATING_MCP_VERBS = frozenset({
+    "send",
+    "reply",
+    "forward",
+    "create",
+    "add",
+    "new",
+    "make",
+    "delete",
+    "del",
+    "remove",
+    "rm",
+    "drop",
+    "purge",
+    "update",
+    "edit",
+    "modify",
+    "change",
+    "set",
+    "unset",
+    "patch",
+    "put",
+    "post",
+    "submit",
+    "close",
+    "reopen",
+    "approve",
+    "reject",
+    "cancel",
+    "schedule",
+    "reschedule",
+    "book",
+    "reserve",
+    "invite",
+    "issue",
+    "publish",
+    "unpublish",
+    "assign",
+    "unassign",
+    "write",
+    "append",
+    "upload",
+    "move",
+    "mv",
+    "rename",
+    "copy",
+    "cp",
+    "mkdir",
+    "archive",
+    "unarchive",
+    "mark",
+    "flag",
+    "tag",
+    "untag",
+    "comment",
+    "complete",
+    "resolve",
+    "transition",
+    "dispatch",
+    "trigger",
+    "execute",
+    "run",
+    "start",
+    "stop",
+    "restart",
+    "sync",
+    "import",
+    "merge",
+    "lock",
+    "unlock",
+    "grant",
+    "revoke",
+    "link",
+    "unlink",
+})
+
+_SCRATCH_PREFIXES = ("/tmp/", "/var/tmp/", "/dev/shm/")
+
+
+def _tokenize_tool_name(tool_name: str) -> list[str]:
+  """Extracts lowercase word tokens from a bare MCP tool name (strips server prefix)."""
+  bare = tool_name.split("__", 1)[-1]
+  camel_split = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", bare)
+  return [tok for tok in re.split(r"[^a-z0-9]+", camel_split.lower()) if tok]
+
+
+def is_scratch_path(path: str, scratch_dir: str = "") -> bool:
+  """Returns True when `path` resides in temporary/scratch storage."""
+  if not path:
+    return True
+  norm = path.rstrip("/")
+  if scratch_dir and (norm == scratch_dir.rstrip("/") or path.startswith(scratch_dir.rstrip("/") + "/")):
+    return True
+  return norm in ("/tmp", "/var/tmp", "/dev/shm") or path.startswith(_SCRATCH_PREFIXES)
 
 
 class ActionLedger:
@@ -252,8 +375,33 @@ class ActionLedger:
     self.calls: dict[str, dict[str, Any]] = {}
 
   @staticmethod
-  def is_mutating_tool(tool_name: str) -> bool:
-    return bool(MUTATING_MCP_RE.search(tool_name))
+  def is_mutating_tool(
+      tool_name: str, annotations: dict[str, Any] | None = None
+  ) -> bool:
+    """Classifies whether an MCP tool mutates simulated external state.
+
+    Respects MCP `annotations` (`readOnlyHint`, `destructiveHint`) when present,
+    then checks token-level verbs on the bare tool name (excluding `<server>__`).
+    """
+    if isinstance(annotations, dict):
+      if annotations.get("readOnlyHint") is True:
+        return False
+      if annotations.get("destructiveHint") is True or annotations.get("readOnlyHint") is False:
+        return True
+    tokens = _tokenize_tool_name(tool_name)
+    if not tokens:
+      return False
+    first = tokens[0]
+    if first in MUTATING_MCP_VERBS:
+      return True
+    if first in READ_ONLY_MCP_VERBS:
+      return False
+    # Noun-first names (e.g., `work_package_create`, `email_send`, `status_set`)
+    if tokens[-1] in MUTATING_MCP_VERBS:
+      return True
+    if tokens[-1] in READ_ONLY_MCP_VERBS:
+      return False
+    return any(tok in MUTATING_MCP_VERBS for tok in tokens)
 
   @staticmethod
   def signature(tool_name: str, arguments: dict[str, Any]) -> str:
@@ -265,17 +413,24 @@ class ActionLedger:
     return hashlib.sha256(canonical.encode("utf-8", "replace")).hexdigest()[:16]
 
   def check_duplicate(
-      self, tool_name: str, arguments: dict[str, Any]
+      self,
+      tool_name: str,
+      arguments: dict[str, Any],
+      annotations: dict[str, Any] | None = None,
   ) -> dict[str, Any] | None:
-    if not self.is_mutating_tool(tool_name):
+    if not self.is_mutating_tool(tool_name, annotations):
       return None
     sig = self.signature(tool_name, arguments)
     return self.calls.get(sig)
 
   def record_success(
-      self, tool_name: str, arguments: dict[str, Any], result_preview: str
+      self,
+      tool_name: str,
+      arguments: dict[str, Any],
+      result_preview: str,
+      annotations: dict[str, Any] | None = None,
   ) -> None:
-    if not self.is_mutating_tool(tool_name):
+    if not self.is_mutating_tool(tool_name, annotations):
       return
     sig = self.signature(tool_name, arguments)
     self.calls[sig] = {
@@ -336,22 +491,41 @@ class WorkspaceState:
     self.facts = FactLedger()
     self.actions = ActionLedger()
     self.loop_detector = LoopDetector(repeat_limit=repeat_limit)
+    self.baseline_files: dict[str, list[int]] = {}
     self.modified_paths: list[str] = []
+    self.discovered_paths: list[str] = []
     self.snapshots: list[SnapshotRecord] = []
     self.best_snapshot: SnapshotRecord | None = None
     self.last_audit: dict[str, Any] | None = None
     self.preflight_summary: str = ""
 
   def mark_modified(self, path: str) -> None:
-    if path and not path.startswith(self.scratch_dir) and path not in self.modified_paths:
+    if path and not is_scratch_path(path, self.scratch_dir) and path not in self.modified_paths:
       self.modified_paths.append(path)
+
+  def update_discovered(self, paths: list[str]) -> None:
+    cleaned: list[str] = []
+    for p in paths:
+      if p and not is_scratch_path(p, self.scratch_dir) and p not in cleaned:
+        cleaned.append(p)
+    self.discovered_paths = cleaned
 
   def candidate_deliverable_paths(self) -> list[str]:
     paths: list[str] = []
-    for p in self.checklist.deliverable_paths() + self.modified_paths:
-      if p and not p.startswith(self.scratch_dir) and p not in paths:
+    # Explicit requirement paths are always audited (even if in unusual dirs).
+    for p in self.checklist.deliverable_paths():
+      if p and p not in paths:
+        paths.append(p)
+    for p in self.modified_paths + self.discovered_paths:
+      if p and not is_scratch_path(p, self.scratch_dir) and p not in paths:
         paths.append(p)
     return paths
+
+  def restore_paths_to_snapshot(self, snap: SnapshotRecord) -> None:
+    """Resets tracked modified/discovered paths back to a rolled-back snapshot."""
+    allowed = set(snap.paths)
+    self.modified_paths = [p for p in self.modified_paths if p in allowed]
+    self.discovered_paths = [p for p in self.discovered_paths if p in allowed]
 
   def register_snapshot(
       self,

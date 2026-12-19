@@ -381,6 +381,7 @@ class ModelClient:
     self.max_output = self.output_ceiling
     self.context_window: int | None = None
     self.prompt_tokens = 0
+    self._conv_tokens: dict[int, int] = {}
     self.token_limit = "max_completion_tokens"
     self.allow_effort = True
     self.responses = config.model_name.lower().startswith(RESPONSES_MODELS)
@@ -392,13 +393,31 @@ class ModelClient:
   async def aclose(self) -> None:
     await self.sdk.close()
 
-  def room(self) -> int | None:
+  def prompt_tokens_for(
+      self, messages: list[dict[str, Any]] | None = None
+  ) -> int:
+    """Returns tracked prompt tokens for a specific conversation `messages`."""
+    if messages is None:
+      return self.prompt_tokens
+    cached = self._conv_tokens.get(id(messages))
+    if cached is not None:
+      return cached
+    return self.estimate_tokens(messages)
+
+  def set_prompt_tokens(
+      self, messages: list[dict[str, Any]] | None, tokens: int
+  ) -> None:
+    self.prompt_tokens = tokens
+    if messages is not None:
+      self._conv_tokens[id(messages)] = tokens
+
+  def room(self, messages: list[dict[str, Any]] | None = None) -> int | None:
     if not self.context_window:
       return None
-    return self.context_window - self.prompt_tokens - CONTEXT_MARGIN
+    return self.context_window - self.prompt_tokens_for(messages) - CONTEXT_MARGIN
 
-  def output_limit(self) -> int:
-    r = self.room()
+  def output_limit(self, messages: list[dict[str, Any]] | None = None) -> int:
+    r = self.room(messages)
     if r is None:
       return self.output_ceiling
     return max(MIN_OUTPUT, min(self.output_ceiling, r))
@@ -422,13 +441,15 @@ class ModelClient:
         // 4
     )
 
-  def _learn_context(self, error: str) -> bool:
+  def _learn_context(
+      self, error: str, messages: list[dict[str, Any]] | None = None
+  ) -> bool:
     win = WINDOW_RE.search(error)
     prm = PROMPT_RE.search(error)
     if win:
       self.context_window = int(next(g for g in win.groups() if g))
     if prm:
-      self.prompt_tokens = int(next(g for g in prm.groups() if g))
+      self.set_prompt_tokens(messages, int(next(g for g in prm.groups() if g)))
     return bool(prm and self.context_window)
 
   def _use_responses(self, error: str) -> bool:
@@ -447,8 +468,12 @@ class ModelClient:
     self.token_limit = "max_tokens"
     return True
 
-  def _drop_effort(self, error: str) -> bool:
-    if not self.allow_effort or not re.search(r"reasoning[._]effort", error):
+  def _drop_effort(self, error: str, sent_effort: bool = True) -> bool:
+    if (
+        not sent_effort
+        or not self.allow_effort
+        or not re.search(r"reasoning[._]effort", error)
+    ):
       return False
     self.allow_effort = False
     return True
@@ -483,13 +508,13 @@ class ModelClient:
   ) -> None:
     self.total_calls += 1
     if reply.usage is None:
-      self.prompt_tokens = self.estimate_tokens(messages)
+      self.set_prompt_tokens(messages, self.estimate_tokens(messages))
       return
     inp = int(reply.usage.prompt_tokens or 0)
     out = int(reply.usage.completion_tokens or 0)
     details = getattr(reply.usage, "prompt_tokens_details", None)
     cached = int(getattr(details, "cached_tokens", 0) or 0)
-    self.prompt_tokens = inp
+    self.set_prompt_tokens(messages, inp)
     self.total_input_tokens += inp
     self.total_output_tokens += out
     self.total_cache_read_tokens += cached
@@ -511,10 +536,12 @@ class ModelClient:
       head: str | None = None,
   ) -> Reply:
     """Streams one completion bounded by `session.time_left() - reserve_sec`."""
+    if self.session.cancelled.is_set():
+      raise taskbridge.Cancelled()
     left = self.session.time_left()
     if left is not None and left <= reserve_sec:
       raise CutOff()
-    self.max_output = self.output_limit()
+    self.max_output = self.output_limit(messages)
     reply = Reply()
 
     async def read() -> None:
@@ -677,6 +704,9 @@ class ModelClient:
     """Completes one streaming call with full 400 recovery and transient backoff."""
     waits = iter(RETRY_WAITS)
     while True:
+      if self.session.cancelled.is_set():
+        raise taskbridge.Cancelled()
+      sent_effort = bool(self._effort_kwargs(role))
       try:
         reply = await self.stream_once(
             messages, tools, tool_choice, reserve_sec, role=role, head=head
@@ -687,14 +717,16 @@ class ModelClient:
         return reply
       except openai.APIStatusError as exc:
         if exc.status_code == 400 and await self._remedy(
-            str(exc), messages, compact_fn
+            str(exc), messages, compact_fn, sent_effort=sent_effort
         ):
           continue
         if not (exc.status_code in (408, 409, 429) or exc.status_code >= 500):
           raise
         failure: Exception = exc
       except StreamBadRequest as exc:
-        if await self._remedy(str(exc), messages, compact_fn):
+        if await self._remedy(
+            str(exc), messages, compact_fn, sent_effort=sent_effort
+        ):
           continue
         raise
       except (openai.APIError, StreamCut) as exc:
@@ -712,25 +744,38 @@ class ModelClient:
       await self.session.log(
           f"model call failed ({str(failure)[:250]}); retrying in {wait}s"
       )
-      await asyncio.sleep(wait)
+      try:
+        await asyncio.wait_for(self.session.cancelled.wait(), timeout=wait)
+        raise taskbridge.Cancelled()
+      except asyncio.TimeoutError:
+        pass
 
   async def _remedy(
-      self, error: str, messages: list[dict[str, Any]], compact_fn: Any
+      self,
+      error: str,
+      messages: list[dict[str, Any]],
+      compact_fn: Any,
+      *,
+      sent_effort: bool = True,
   ) -> bool:
     if CONTEXT_FULL.search(error):
       sent = self.max_output
-      measured = self._learn_context(error)
-      if measured and (self.room() or 0) >= MIN_OUTPUT and self.output_limit() < sent:
+      measured = self._learn_context(error, messages)
+      if (
+          measured
+          and (self.room(messages) or 0) >= MIN_OUTPUT
+          and self.output_limit(messages) < sent
+      ):
         return True
       if compact_fn is not None and await compact_fn(messages, force=True):
         return True
-      if not measured and self.output_limit() < sent:
+      if not measured and self.output_limit(messages) < sent:
         return True
       return self.cut_unread(messages)
     return (
         self._use_responses(error)
         or self._use_max_tokens(error)
-        or self._drop_effort(error)
+        or self._drop_effort(error, sent_effort=sent_effort)
         or self._shrink_output(error)
     )
 
@@ -761,5 +806,5 @@ class ModelClient:
       size = len(m["content"])
       keep = size // 2 if share is None or share >= size - 100 else share
       m["content"] = clip_text(m["content"], max(UNREAD_KEEP, keep))
-    self.prompt_tokens = self.estimate_tokens(messages)
+    self.set_prompt_tokens(messages, self.estimate_tokens(messages))
     return True
