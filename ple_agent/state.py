@@ -14,6 +14,27 @@ import re
 from typing import Any
 
 
+def _clean_str(val: Any) -> str:
+  return "" if val is None else str(val).strip()
+
+
+def _clean_str_list(val: Any) -> list[str]:
+  if val is None:
+    return []
+  if isinstance(val, str):
+    s = val.strip()
+    return [s] if s else []
+  if isinstance(val, (list, tuple, set)):
+    out: list[str] = []
+    for item in val:
+      s = _clean_str(item)
+      if s and s not in out:
+        out.append(s)
+    return out
+  s = _clean_str(val)
+  return [s] if s else []
+
+
 @dataclasses.dataclass
 class RequirementRecord:
   """One extracted requirement linking instruction source to validation and output."""
@@ -79,18 +100,19 @@ class RequirementChecklist:
       status: str = "pending",
       notes: str = "",
   ) -> RequirementRecord:
-    req_id = req_id.strip() or f"REQ-{len(self.items) + 1}"
+    req_id = _clean_str(req_id) or f"REQ-{len(self.items) + 1}"
+    norm_status = _clean_str(status).lower()
     rec = RequirementRecord(
         req_id=req_id,
-        description=description.strip(),
-        deliverable_path=deliverable_path.strip(),
-        expected_format=expected_format.strip(),
-        units_or_rounding=units_or_rounding.strip(),
-        source=source.strip(),
-        explicit=bool(explicit),
-        validation_plan=validation_plan.strip(),
-        status=status if status in ("pending", "verified", "failed", "unknown") else "pending",
-        notes=notes.strip(),
+        description=_clean_str(description),
+        deliverable_path=_clean_str(deliverable_path),
+        expected_format=_clean_str(expected_format),
+        units_or_rounding=_clean_str(units_or_rounding),
+        source=_clean_str(source),
+        explicit=bool(explicit) if explicit is not None else True,
+        validation_plan=_clean_str(validation_plan),
+        status=norm_status if norm_status in ("pending", "verified", "failed", "unknown") else "pending",
+        notes=_clean_str(notes),
     )
     self.items[req_id] = rec
     return rec
@@ -139,32 +161,36 @@ class FactLedger:
       dependents: list[str] | None = None,
   ) -> tuple[FactRecord, list[str]]:
     """Records or updates a fact; if value changes, invalidates dependents."""
-    fact_id = fact_id.strip() or f"F-{len(self.facts) + 1}"
+    fact_id = _clean_str(fact_id) or f"F-{len(self.facts) + 1}"
+    new_value = _clean_str(value)
+    new_revision = _clean_str(revision)
     previous = self.facts.get(fact_id)
     invalidated: list[str] = []
-    if previous is not None and previous.value != str(value):
+    if previous is not None and previous.value != new_value:
       # Keep old value in superseded registry so export auditor can flag stale
       # numbers that still linger in delivered files after a revision update.
       self.superseded_values.setdefault(fact_id, []).append({
           "key": previous.key,
           "old_value": previous.value,
-          "new_value": str(value),
+          "new_value": new_value,
           "old_revision": previous.revision,
-          "new_revision": revision.strip(),
+          "new_revision": new_revision,
       })
       invalidated = self.invalidate_dependents(fact_id)
+    prev_deps = list(previous.dependents) if previous else []
+    new_deps = _clean_str_list(dependents)
     rec = FactRecord(
         fact_id=fact_id,
-        key=key.strip(),
-        value=str(value).strip(),
-        unit=unit.strip(),
-        source_locator=source_locator.strip(),
-        revision=revision.strip(),
-        authority=authority.strip() or "working",
-        scope=scope.strip(),
-        confidence=confidence.strip() or "verified",
-        competing_readings=[str(x) for x in (competing_readings or [])],
-        dependents=[str(x) for x in (dependents or (previous.dependents if previous else []))],
+        key=_clean_str(key),
+        value=new_value,
+        unit=_clean_str(unit),
+        source_locator=_clean_str(source_locator),
+        revision=new_revision,
+        authority=_clean_str(authority) or "working",
+        scope=_clean_str(scope),
+        confidence=_clean_str(confidence) or "verified",
+        competing_readings=_clean_str_list(competing_readings),
+        dependents=new_deps if new_deps else prev_deps,
         stale=False,
     )
     self.facts[fact_id] = rec

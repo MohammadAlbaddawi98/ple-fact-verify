@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import json
 import shlex
+import zlib
 from typing import Any
 
 # Threshold above which base64 JSON payloads switch from argv[1] to stdin heredoc
@@ -18,9 +19,14 @@ _ARGV_PAYLOAD_LIMIT = 32768
 
 
 def _python_exec_cmd(script: str, payload_obj: dict[str, Any] | None = None, raw_arg: str | None = None) -> str:
-  """Builds a safe `python3 -c` command passing small payloads via argv and large ones via stdin."""
-  script_b64 = base64.b64encode(script.encode("utf-8")).decode("ascii")
-  runner = f"import base64; exec(base64.b64decode({script_b64!r}).decode())"
+  """Builds a safe `python3 -c` command using zlib-compressed script and argv/stdin payload."""
+  script_b64 = base64.b64encode(
+      zlib.compress(script.encode("utf-8"), level=9)
+  ).decode("ascii")
+  runner = (
+      "import base64, zlib; "
+      f"exec(zlib.decompress(base64.b64decode({script_b64!r})).decode())"
+  )
   if payload_obj is not None:
     payload_b64 = base64.b64encode(
         json.dumps(payload_obj, ensure_ascii=False).encode("utf-8")
@@ -182,7 +188,7 @@ print(json.dumps({"ok": True, "changed": changed}))
 # Receives JSON payload via base64 argv[1] (or stdin when argv[1] == "-"):
 #   {"paths": [...], "active_facts": [...], "superseded": [...]}
 _AUDIT_PY = r"""
-import ast, base64, csv, hashlib, json, math, os, re, shutil, subprocess, sys, tempfile, zipfile
+import ast, base64, csv, hashlib, itertools, json, math, os, re, shutil, subprocess, sys, tempfile, zipfile
 import xml.etree.ElementTree as ET
 
 raw_b64 = sys.stdin.read().strip() if len(sys.argv) > 1 and sys.argv[1] == "-" else sys.argv[1]
@@ -190,6 +196,7 @@ payload = json.loads(base64.b64decode(raw_b64).decode("utf-8"))
 paths = payload.get("paths") or []
 active_facts = payload.get("active_facts") or []
 superseded = payload.get("superseded") or []
+stale_facts = payload.get("stale_facts") or []
 
 MAX_FILE_BYTES = 95 * 1024 * 1024
 XLSX_ERRORS = frozenset({"#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!", "#NULL!"})
@@ -302,11 +309,21 @@ def audit_xlsx(path, label):
             info["sheets"].append({"name": name, "rows": ws_f.max_row, "cols": ws_f.max_column, "hidden": hidden})
             if hidden:
                 add_warning(label, "HIDDEN_SHEET", f"Sheet '{name}' is hidden ({ws_f.sheet_state})")
-            for r_idx, (row_f, row_v) in enumerate(zip(ws_f.iter_rows(values_only=True), ws_v.iter_rows(values_only=True)), 1):
+            for r_idx, (row_f, row_v) in enumerate(
+                itertools.zip_longest(
+                    ws_f.iter_rows(values_only=True),
+                    ws_v.iter_rows(values_only=True),
+                    fillvalue=(),
+                ),
+                1,
+            ):
                 if scanned_cells >= max_cells:
                     add_warning(label, "XLSX_SCAN_CAPPED", f"Cell scan capped at {max_cells} cells")
                     break
-                for c_idx, (vf, vv) in enumerate(zip(row_f, row_v), 1):
+                for c_idx, (vf, vv) in enumerate(
+                    itertools.zip_longest(row_f or (), row_v or (), fillvalue=None),
+                    1,
+                ):
                     scanned_cells += 1
                     coord = f"{name}!R{r_idx}C{c_idx}"
                     formula_text = None
@@ -739,7 +756,30 @@ for sup in superseded:
             )
             add_warning(label, "POSSIBLE_STALE_REVISION_VALUE", msg)
 
-# Cross-document check 2: record where verified active facts appear across deliverables.
+# Cross-document check 2: flag unresolved stale dependent facts in Fact Ledger.
+for sf in stale_facts:
+    fid = str(sf.get("fact_id") or "").strip() or "(unknown)"
+    key = str(sf.get("key") or "").strip() or fid
+    val = str(sf.get("value") or "").strip()
+    unit = str(sf.get("unit") or "").strip()
+    rev = str(sf.get("revision") or "").strip()
+    found_in = []
+    if is_specific_superseded_value(val):
+        pat = build_value_regex(val)
+        if pat is not None:
+            found_in = [label for label, txt in extracted_texts.items() if pat.search(txt)]
+    val_disp = f"{val} {unit}".strip() if val else "(empty)"
+    rev_disp = f" (rev={rev})" if rev else ""
+    where_disp = f"; stale value still appears in: {', '.join(found_in[:5])}" if found_in else ""
+    msg = (
+        f"Unresolved stale dependent fact '{fid}' ({key} = {val_disp}{rev_disp}){where_disp}. "
+        f"Recompute affected value(s), update all deliverables, and re-record via record_fact."
+    )
+    if found_in:
+        report["cross_doc_issues"].append(msg)
+    add_defect("(fact_ledger)", "STALE_DEPENDENT_FACT", msg)
+
+# Cross-document check 3: record where verified active facts appear across deliverables.
 for af in active_facts[:40]:
     val = str(af.get("value") or "").strip()
     key = str(af.get("key") or "").strip()
@@ -773,12 +813,14 @@ def build_audit_command(
     paths: list[str],
     active_facts: list[dict[str, Any]] | None = None,
     superseded: list[dict[str, Any]] | None = None,
+    stale_facts: list[dict[str, Any]] | None = None,
 ) -> str:
   """Returns a safe bash command executing the deterministic reopened-file auditor."""
   payload = {
       "paths": paths,
       "active_facts": active_facts or [],
       "superseded": superseded or [],
+      "stale_facts": stale_facts or [],
   }
   return _python_exec_cmd(_AUDIT_PY, payload_obj=payload)
 
@@ -849,6 +891,9 @@ MAX_SNAP_BYTES = 256 * 1024 * 1024
 
 targets = []
 seen = set()
+saved_dirs = []
+known_dir_files = []
+known_subdirs = []
 for p in cfg["paths"]:
     if os.path.islink(p):
         continue
@@ -857,19 +902,29 @@ for p in cfg["paths"]:
             seen.add(p)
             targets.append(p)
     elif os.path.isdir(p):
+        dir_files = []
+        dir_subs = []
+        dir_truncated = False
         for dp, dnames, fns in os.walk(p):
             dnames[:] = sorted(d for d in dnames if not d.startswith(".") and d not in SKIP_DIRS)
+            for dn in dnames:
+                dir_subs.append(os.path.join(dp, dn))
             for fn in sorted(fns):
                 if fn.startswith(".") or fn.endswith(".ple_restore_tmp"):
                     continue
                 full = os.path.join(dp, fn)
+                dir_files.append(full)
                 if not os.path.islink(full) and os.path.isfile(full) and full not in seen:
-                    seen.add(full)
-                    targets.append(full)
-                    if len(targets) >= MAX_SNAP_FILES:
-                        break
-            if len(targets) >= MAX_SNAP_FILES:
-                break
+                    if len(targets) < MAX_SNAP_FILES:
+                        seen.add(full)
+                        targets.append(full)
+                    else:
+                        dir_truncated = True
+        if not dir_truncated:
+            if p not in saved_dirs:
+                saved_dirs.append(p)
+            known_dir_files.extend(dir_files)
+            known_subdirs.extend(dir_subs)
 
 saved = []
 total_bytes = 0
@@ -887,8 +942,13 @@ for idx, p in enumerate(targets[:MAX_SNAP_FILES]):
     saved.append({"path": p, "blob": blob})
 
 with open(os.path.join(dest_root, "_manifest.json"), "w", encoding="utf-8") as fh:
-    json.dump({"saved": saved}, fh)
-print(json.dumps({"ok": True, "saved": [s["path"] for s in saved]}))
+    json.dump({
+        "saved": saved,
+        "saved_dirs": saved_dirs,
+        "known_dir_files": known_dir_files,
+        "known_subdirs": known_subdirs,
+    }, fh)
+print(json.dumps({"ok": True, "saved": [s["path"] for s in saved], "saved_dirs": saved_dirs}))
 """
   return _python_exec_cmd(
       py,
@@ -916,7 +976,11 @@ if not os.path.isfile(manifest):
     print(json.dumps({"ok": False, "error": "snapshot not found"}))
     sys.exit(1)
 with open(manifest, "r", encoding="utf-8") as fh:
-    saved = json.loads(fh.read()).get("saved") or []
+    manifest_data = json.loads(fh.read())
+saved = manifest_data.get("saved") or []
+saved_dirs = manifest_data.get("saved_dirs") or []
+known_files = set(manifest_data.get("known_dir_files") or [])
+known_subdirs = set(manifest_data.get("known_subdirs") or [])
 saved_paths = set()
 restored = []
 for entry in saved:
@@ -937,16 +1001,40 @@ for entry in saved:
             except OSError:
                 pass
             raise
+known_files |= saved_paths
 removed = []
-for extra in cfg.get("remove_extra_paths") or []:
-    if extra in saved_paths or not extra:
-        continue
-    if os.path.islink(extra) or os.path.isfile(extra):
+removed_set = set()
+def _remove_extra(path):
+    if not path or path in known_files or path in removed_set:
+        return
+    if os.path.islink(path) or os.path.isfile(path):
         try:
-            os.unlink(extra)
-            removed.append(extra)
+            os.unlink(path)
+            removed.append(path)
+            removed_set.add(path)
         except OSError:
             pass
+
+for extra in cfg.get("remove_extra_paths") or []:
+    _remove_extra(extra)
+
+SKIP_DIRS = {"__pycache__", "node_modules", ".git", ".venv", "venv"}
+for d in saved_dirs:
+    if not os.path.isdir(d) or os.path.islink(d):
+        continue
+    for dp, _dnames, fns in os.walk(d, topdown=False):
+        rel_parts = os.path.relpath(dp, d).split(os.sep) if dp != d else []
+        if any(part.startswith(".") or part in SKIP_DIRS for part in rel_parts):
+            continue
+        for fn in sorted(fns):
+            if fn.startswith(".") or fn.endswith(".ple_restore_tmp"):
+                continue
+            _remove_extra(os.path.join(dp, fn))
+        if dp != d and dp not in known_subdirs:
+            try:
+                os.rmdir(dp)
+            except OSError:
+                pass
 print(json.dumps({"ok": True, "restored": restored, "removed": removed}))
 """
   return _python_exec_cmd(

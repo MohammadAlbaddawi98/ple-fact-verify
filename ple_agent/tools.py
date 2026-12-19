@@ -198,6 +198,32 @@ MCP_CATALOG_TOOLS = [
     ),
 ]
 
+_REQ_FIELDS = frozenset({
+    "req_id",
+    "description",
+    "deliverable_path",
+    "expected_format",
+    "units_or_rounding",
+    "source",
+    "explicit",
+    "validation_plan",
+    "status",
+    "notes",
+})
+_FACT_FIELDS = frozenset({
+    "fact_id",
+    "key",
+    "value",
+    "unit",
+    "source_locator",
+    "revision",
+    "authority",
+    "scope",
+    "confidence",
+    "competing_readings",
+    "dependents",
+})
+
 
 class MCPServerWrapper(taskbridge.MCPClient):
   """Streamable HTTP MCP client for a single task application server."""
@@ -446,16 +472,41 @@ class ToolExecutor:
       await self.discover_modified_deliverables()
     raw_paths = paths or self.state.candidate_deliverable_paths()
     resolved = [self.resolve_path(p) for p in raw_paths if p]
+    stale = [
+        {
+            "fact_id": f.fact_id,
+            "key": f.key,
+            "value": f.value,
+            "unit": f.unit,
+            "revision": f.revision,
+        }
+        for f in self.state.facts.stale_facts()
+    ]
     if not resolved:
+      hard_defects = [
+          {
+              "path": "(fact_ledger)",
+              "code": "STALE_DEPENDENT_FACT",
+              "message": (
+                  f"Unresolved stale dependent fact '{sf['fact_id']}'"
+                  f" ({sf['key']} = {sf['value']} {sf['unit']}".strip()
+                  + (f", rev={sf['revision']}" if sf["revision"] else "")
+                  + "). Recompute affected value(s) and re-record via record_fact."
+              ),
+          }
+          for sf in stale
+      ]
       empty = {
-          "ok": True,
-          "hard_defects": [],
+          "ok": not hard_defects,
+          "hard_defects": hard_defects,
           "warnings": [],
           "files": {},
           "cross_doc_issues": [],
           "fact_coverage": {},
       }
       self.state.last_audit = empty
+      if hard_defects:
+        return empty, audit.format_audit_summary(empty)
       return empty, "Deterministic Export Audit: no candidate deliverable paths recorded yet."
     active = [
         {"key": f.key, "value": f.value, "unit": f.unit, "revision": f.revision}
@@ -465,6 +516,7 @@ class ToolExecutor:
         resolved,
         active_facts=active,
         superseded=self.state.facts.superseded_entries(),
+        stale_facts=stale,
     )
     res = await self.session.exec(cmd, timeout_sec=60)
     parsed = audit.parse_audit_output(res.get("output") or "")
@@ -473,8 +525,8 @@ class ToolExecutor:
 
   async def compute_deliverable_hashes(
       self, paths: list[str] | None = None
-  ) -> dict[str, str]:
-    """Computes SHA-256 digests of candidate deliverables for read-only integrity checks."""
+  ) -> dict[str, str] | None:
+    """Computes SHA-256 digests of candidate deliverables; returns None on exec error."""
     raw_paths = paths or self.state.candidate_deliverable_paths()
     resolved = [self.resolve_path(p) for p in raw_paths if p]
     if not resolved:
@@ -483,15 +535,15 @@ class ToolExecutor:
       cmd = audit.build_hash_command(resolved)
       res = await self.session.exec(cmd, timeout_sec=30)
       if res.get("exit_code") != 0:
-        return {}
+        return None
       lines = [ln.strip() for ln in (res.get("output") or "").splitlines() if ln.strip()]
       if not lines:
-        return {}
+        return None
       data = json.loads(lines[-1])
       digests = data.get("digests")
-      return dict(digests) if isinstance(digests, dict) else {}
+      return dict(digests) if isinstance(digests, dict) else None
     except Exception:  # pylint: disable=broad-exception-caught
-      return {}
+      return None
 
   async def take_snapshot(
       self, label: str, paths: list[str] | None = None
@@ -555,8 +607,21 @@ class ToolExecutor:
     except Exception:  # pylint: disable=broad-exception-caught
       pass
 
-  def find_mcp(self, query: str) -> str:
+  def find_mcp(self, query: str, *, read_only: bool = False) -> str:
     words = [w for w in re.split(r"[^a-z0-9]+", query.lower()) if w]
+    candidates = [
+        item
+        for item in self.mcp_map.items()
+        if not (
+            read_only
+            and self.state.actions.is_mutating_tool(
+                item[0],
+                item[1][1].get("annotations")
+                if isinstance(item[1][1].get("annotations"), dict)
+                else None,
+            )
+        )
+    ]
 
     def score(item: tuple[str, tuple[MCPServerWrapper, dict[str, Any]]]) -> int:
       name, (_, t) = item
@@ -569,7 +634,7 @@ class ToolExecutor:
 
     best = [
         item
-        for item in sorted(self.mcp_map.items(), key=score, reverse=True)[:8]
+        for item in sorted(candidates, key=score, reverse=True)[:8]
         if score(item) > 0
     ]
     if not best:
@@ -620,7 +685,7 @@ class ToolExecutor:
       self, name: str, args: dict[str, Any], *, read_only: bool
   ) -> str:
     if name == "mcp_find":
-      return self.find_mcp(str(args.get("query", "")))
+      return self.find_mcp(str(args.get("query", "")), read_only=read_only)
 
     if name == "mcp_call":
       target_name = str(args.get("tool", ""))
@@ -641,8 +706,14 @@ class ToolExecutor:
     if name == "read_file":
       return await self._read_file(str(args["path"]))
     if name == "audit_deliverables":
-      paths = args.get("paths")
-      _, summary = await self.run_audit(paths if isinstance(paths, list) else None)
+      raw_paths = args.get("paths")
+      if isinstance(raw_paths, str) and raw_paths.strip():
+        audit_paths: list[str] | None = [raw_paths.strip()]
+      elif isinstance(raw_paths, list):
+        audit_paths = [str(p) for p in raw_paths if p]
+      else:
+        audit_paths = None
+      _, summary = await self.run_audit(audit_paths)
       return summary
 
     if read_only:
@@ -660,15 +731,25 @@ class ToolExecutor:
           bool(args.get("replace_all", False)),
       )
     if name == "record_requirement":
-      rec = self.state.checklist.upsert(**args)
+      if "description" not in args or args.get("description") is None:
+        return "error: record_requirement requires 'description'"
+      filtered = {k: v for k, v in args.items() if k in _REQ_FIELDS}
+      filtered.setdefault("req_id", "")
+      rec = self.state.checklist.upsert(**filtered)
       return f"Recorded requirement {rec.req_id} ({rec.status})"
     if name == "record_fact":
-      rec, invalidated = self.state.facts.record(**args)
+      if "key" not in args or args.get("key") is None or "value" not in args or args.get("value") is None:
+        return "error: record_fact requires 'key' and 'value'"
+      filtered = {k: v for k, v in args.items() if k in _FACT_FIELDS}
+      filtered.setdefault("fact_id", "")
+      rec, invalidated = self.state.facts.record(**filtered)
       msg = f"Recorded fact {rec.fact_id}: {rec.key} = {rec.value} {rec.unit}".strip()
       if invalidated:
         msg += f" | INVALIDATED dependent facts: {', '.join(invalidated)}"
       return msg
     if name == "invalidate_fact":
+      if not args.get("fact_id"):
+        return "error: invalidate_fact requires 'fact_id'"
       affected = self.state.facts.invalidate(
           str(args["fact_id"]), str(args.get("reason") or "")
       )

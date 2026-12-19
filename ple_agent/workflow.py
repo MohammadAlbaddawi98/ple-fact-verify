@@ -9,7 +9,6 @@ Supports three matched experimental modes controlled via `HARNESS_MODE`:
 
 from __future__ import annotations
 
-import asyncio
 import dataclasses
 import re
 from typing import Any
@@ -18,9 +17,11 @@ import taskbridge
 
 from ple_agent import prompts
 from ple_agent.client import (
+    UNREAD_KEEP,
     CutOff,
     ModelClient,
     OutOfTime,
+    clip_text,
     parse_tool_arguments,
     visible_text,
 )
@@ -95,6 +96,7 @@ def should_trigger_repair(
     finish_margin_sec: float,
     round_index: int,
     max_rounds: int,
+    stale_fact_count: int = 0,
 ) -> tuple[bool, str]:
   """Transparent Value-of-Information (VoI) decision rule for triggering repair.
 
@@ -111,6 +113,8 @@ def should_trigger_repair(
   hard_export_defects = len((audit_report or {}).get("hard_defects") or [])
   if hard_export_defects > 0:
     return True, f"deterministic export audit found {hard_export_defects} hard defect(s)"
+  if stale_fact_count > 0:
+    return True, f"fact ledger has {stale_fact_count} unresolved stale dependent fact(s)"
   if assessment.passed:
     return False, "verifier passed all checks"
   if assessment.high_count > 0:
@@ -265,6 +269,35 @@ class WorkflowRunner:
     left = self.session.time_left()
     return left is None or left >= needed_sec
 
+  async def _guard_readonly_integrity(
+      self,
+      pre_hashes: dict[str, str] | None,
+      pre_paths: set[str],
+      phase_label: str,
+  ) -> None:
+    """Restores deliverables and cleans stray files if a read-only phase mutated disk."""
+    snap = self.state.snapshots[-1] if self.state.snapshots else None
+    if snap is None or pre_hashes is None:
+      return
+    await self.tools.discover_modified_deliverables()
+    post_paths = set(self.state.candidate_deliverable_paths())
+    post_hashes = await self.tools.compute_deliverable_hashes()
+    extra_discovered = post_paths - pre_paths
+    hash_changed = post_hashes is not None and post_hashes != pre_hashes
+    if not hash_changed and not extra_discovered:
+      return
+    extra_from_hashes = (
+        (set(post_hashes) - set(pre_hashes)) if post_hashes is not None else set()
+    )
+    extra_paths = sorted(extra_discovered | extra_from_hashes)
+    rb = await self.tools.rollback_snapshot(
+        snap.snapshot_id, remove_extra_paths=extra_paths
+    )
+    await self.session.log(
+        f"{phase_label} READ-ONLY GUARD: restored mutated deliverables and"
+        f" removed {len(extra_paths)} extra path(s). {rb}"
+    )
+
   async def _verify_and_repair(
       self,
       work_messages: list[dict[str, Any]],
@@ -287,6 +320,8 @@ class WorkflowRunner:
         and self.config.blind_spec_first
         and self._has_time_for(self.finish_margin + 180.0)
     ):
+      pre_spec_paths = set(self.state.candidate_deliverable_paths())
+      pre_spec_hashes = await self.tools.compute_deliverable_hashes()
       spec_reserve = (
           self.finish_margin
           if self.total_budget is None
@@ -322,6 +357,9 @@ class WorkflowRunner:
           read_only=True,
           update_final=False,
       )
+      await self._guard_readonly_integrity(
+          pre_spec_hashes, pre_spec_paths, "BLIND_SPEC"
+      )
       await self.session.log(f"blind spec extracted ({len(blind_spec)} chars)")
 
     max_rounds = (
@@ -335,6 +373,7 @@ class WorkflowRunner:
           if self.total_budget is None
           else max(self.finish_margin, min(self.total_budget * 0.08, 900.0))
       )
+      pre_verify_paths = set(self.state.candidate_deliverable_paths())
       pre_verify_hashes = await self.tools.compute_deliverable_hashes()
       review_prompt_parts = [f"## Task Instruction\n{self.session.instruction}"]
       if blind_spec:
@@ -370,17 +409,11 @@ class WorkflowRunner:
           read_only=True,
           update_final=False,
       )
-      # Guard read-only verifier integrity: if verifier altered deliverables via
-      # bash despite instructions, immediately restore from best snapshot.
-      if pre_verify_hashes and self.state.best_snapshot is not None:
-        post_verify_hashes = await self.tools.compute_deliverable_hashes()
-        if post_verify_hashes and post_verify_hashes != pre_verify_hashes:
-          rb = await self.tools.rollback_snapshot(
-              self.state.best_snapshot.snapshot_id
-          )
-          await self.session.log(
-              f"VERIFIER READ-ONLY GUARD: restored mutated deliverables. {rb}"
-          )
+      # Guard read-only verifier integrity: if verifier altered deliverables or
+      # created stray files via bash despite instructions, restore immediately.
+      await self._guard_readonly_integrity(
+          pre_verify_hashes, pre_verify_paths, "VERIFIER"
+      )
 
       assessment = parse_verifier_verdict(verdict_text)
       await self.session.log(
@@ -396,6 +429,7 @@ class WorkflowRunner:
           finish_margin_sec=self.finish_margin,
           round_index=round_idx,
           max_rounds=max_rounds,
+          stale_fact_count=len(self.state.facts.stale_facts()),
       )
       await self.session.log(f"VoI repair decision: {do_repair} ({reason})")
       if not do_repair:
@@ -636,50 +670,119 @@ class WorkflowRunner:
     cut = len(messages) - 6
     while cut > 3 and messages[cut].get("role") == "tool":
       cut -= 1
+
+    short_forced = False
     if cut < 10:
-      return bool(cuts)
-
-    notes_text = ""
-    try:
-      notes_reply = await self.client.stream_once(
-          messages[:cut] + [{"role": "user", "content": prompts.COMPACTION_SUMMARY_PROMPT}],
-          tools=tools or [],
-          tool_choice="none",
-          reserve_sec=self.finish_margin,
-          role="wrap_up",
-      )
-      await self.client.record_usage(notes_reply, messages[:cut])
-      if notes_reply.finish is not None:
-        notes_text = visible_text(notes_reply.text)
-    except Exception as exc:  # pylint: disable=broad-exception-caught
-      await self.session.log(f"compaction notes failed: {str(exc)[:180]}")
-
-    if not notes_text:
       if not force:
         return bool(cuts)
-      # Emergency deterministic compaction fallback on forced context overflow:
-      # preserve the task instruction, structured Fact Ledger/Checklist anchor,
-      # and recent turns starting at a safe non-tool boundary so 400 cannot crash.
-      notes_text = (
-          "(Earlier turns compacted deterministically to recover from context"
-          " window overflow; rely on the preserved state below and re-read"
-          " files on disk as needed.)"
+      # If large unread tool results exist, let client._remedy trim them via
+      # cut_unread first rather than discarding the few recent turns.
+      has_large_unread = any(
+          len(m.get("content") or "") > 2 * UNREAD_KEEP
+          for m in self.client.unread_tool_messages(messages)
       )
-    anchor = self.state.render_compaction_anchor()
-    messages[:] = (
-        messages[:2]
-        + [{
-            "role": "user",
-            "content": (
-                "## Compacted Engineering State (earlier turns summarized)\n\n"
-                f"{notes_text}\n\n{anchor}"
-            ),
-        }]
-        + messages[cut:]
+      if has_large_unread:
+        return bool(cuts)
+      # Aggressive valid cut for short forced-overflow conversations: keep the
+      # newest non-tool turn boundary and compact earlier turns messages[2:cut].
+      cut = len(messages) - 1
+      while cut > 2 and messages[cut].get("role") == "tool":
+        cut -= 1
+      short_forced = True
+
+    dropped_slice = messages[2:cut] if cut > 2 else []
+    already_single_compacted = (
+        len(dropped_slice) == 1
+        and str(dropped_slice[0].get("content") or "").startswith(
+            "## Compacted Engineering State"
+        )
     )
-    await self.session.log(f"compaction: replaced {cut - 2} messages with anchored notes")
-    self.client.set_prompt_tokens(messages, self.client.estimate_tokens(messages))
-    return True
+    if cut > 2 and dropped_slice and not already_single_compacted:
+      before_est = self.client.estimate_tokens(messages)
+      notes_text = ""
+      if not short_forced:
+        try:
+          notes_reply = await self.client.stream_once(
+              messages[:cut]
+              + [{"role": "user", "content": prompts.COMPACTION_SUMMARY_PROMPT}],
+              tools=tools or [],
+              tool_choice="none",
+              reserve_sec=self.finish_margin,
+              role="wrap_up",
+          )
+          await self.client.record_usage(notes_reply, messages[:cut])
+          if notes_reply.finish is not None:
+            notes_text = visible_text(notes_reply.text)
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+          await self.session.log(f"compaction notes failed: {str(exc)[:180]}")
+
+      if not notes_text:
+        if not force:
+          return bool(cuts)
+        notes_text = (
+            "(Earlier turns compacted deterministically to recover from context"
+            " window overflow; rely on the preserved state below and re-read"
+            " files on disk as needed.)"
+        )
+      anchor = self.state.render_compaction_anchor()
+      compacted_content = (
+          "## Compacted Engineering State (earlier turns summarized)\n\n"
+          f"{notes_text}\n\n{anchor}"
+      )
+      candidate = (
+          messages[:2]
+          + [{"role": "user", "content": compacted_content}]
+          + messages[cut:]
+      )
+      if short_forced and self.client.estimate_tokens(candidate) >= before_est:
+        # Ensure aggressive short-conversation compaction strictly shrinks tokens.
+        dropped_chars = sum(
+            len(str(m.get("content") or "")) + len(str(m.get("reasoning_content") or ""))
+            for m in dropped_slice
+        )
+        max_note_chars = max(300, dropped_chars // 2)
+        if len(compacted_content) > max_note_chars:
+          compacted_content = clip_text(compacted_content, max_note_chars)
+          candidate = (
+              messages[:2]
+              + [{"role": "user", "content": compacted_content}]
+              + messages[cut:]
+          )
+      if not short_forced or self.client.estimate_tokens(candidate) < before_est:
+        messages[:] = candidate
+        await self.session.log(
+            f"compaction: replaced {cut - 2} messages with anchored notes"
+        )
+        self.client.set_prompt_tokens(
+            messages, self.client.estimate_tokens(messages)
+        )
+        return True
+
+    if not force:
+      return bool(cuts)
+
+    # Final bounded emergency shrink for forced 400 overflow when no earlier
+    # turns can be dropped (e.g. <=4 messages with oversized assistant/user text
+    # or reasoning_content). Always shrinks strictly so 400 cannot loop forever.
+    shrunk = False
+    for m in messages[1:]:
+      rsn = m.get("reasoning_content")
+      if isinstance(rsn, str) and len(rsn) > 400:
+        m["reasoning_content"] = clip_text(rsn, 200)
+        shrunk = True
+      content = m.get("content")
+      if isinstance(content, str) and len(content) > 4000 and id(m) not in unread:
+        m["content"] = clip_text(content, max(2000, len(content) // 2))
+        shrunk = True
+    if shrunk:
+      await self.session.log(
+          "compaction: emergency shrink applied to oversized message content"
+      )
+      self.client.set_prompt_tokens(
+          messages, self.client.estimate_tokens(messages)
+      )
+      return True
+    return bool(cuts)
 
   async def _apply_factual_delivery_guard(
       self, summary: str, audit_report: dict[str, Any]
