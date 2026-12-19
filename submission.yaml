@@ -1,0 +1,20 @@
+# Copyright 2026 Contributors
+# Licensed under the Apache License, Version 2.0.
+
+name: ple-fact-verify
+model_api: google-cloud/gemini-4-neon
+install: >-
+  uv venv --python 3.12 /opt/harness/venv
+  && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
+serve: /opt/harness/venv/bin/python {src}/serve.py
+env:
+  HARNESS_MODE: "fact_verify"
+  REASONING_EFFORT: "default"
+  MAX_OUTPUT_TOKENS: "32000"
+  COMPACT_AT_TOKENS: "220000"
+  MAX_REPAIR_ROUNDS: "2"
+  VERIFY_MIN_BUDGET_SEC: "900"
+  BLIND_SPEC_FIRST: "1"
+  PREFLIGHT_PROBE: "1"
+  ADAPTIVE_EFFORT: "0"
+  LOG_LEVEL: "info"

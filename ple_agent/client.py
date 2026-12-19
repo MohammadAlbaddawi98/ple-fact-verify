@@ -1,0 +1,765 @@
+"""Multi-provider streaming OpenAI-compatible client for PLE models.
+
+Supports all 11 Google-sponsored models (Gemini 4 Neon/Carbon/Hydrogen/Argon,
+Claude Opus 5.5, Gemini 3.8 Flash, GLM 5.2, gpt-oss 120B, Gemma 4 26B, Llama 4
+Maverick) as well as Responses API fallback.
+
+Adapted from streaming accumulation and provider-compatibility patterns in
+google-research/ple `sample_submissions/custom-openai/serve.py` (Apache-2.0).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+import types
+from typing import Any
+
+import openai
+import taskbridge
+
+from ple_agent.config import Config
+
+RETRY_WAITS = (5, 15, 30, 60, 120)
+MIN_OUTPUT = 1024
+UNREAD_KEEP = 600
+CONTEXT_MARGIN = 1024
+
+RESPONSES_MODELS = ("gpt-6",)
+RESPONSES_ONLY = re.compile(
+    r"/v1/responses|not supported.{0,80} in /v1/chat/completions"
+)
+CONTEXT_FULL = re.compile(
+    r"context.?(length|window|size|limit)|maximum context|too many"
+    r" tokens|prompt is too long|maximum prompt length"
+    r"|(input|prompt|request|messages?)\b[^.]{0,40}(too long|exceed)"
+    r"|exceed[^.]{0,40}(token|context)",
+    re.I,
+)
+WINDOW_RE = re.compile(
+    r"maximum context length (?:is |of )?(\d+)"
+    r"|context (?:window|length|size)(?: limit)?(?: is| of)? (\d+)"
+    r"|tokens? > (\d+) maximum|maximum number of tokens allowed \((\d+)\)"
+    r"|maximum prompt length is (\d+)",
+    re.I,
+)
+PROMPT_RE = re.compile(
+    r"(\d+) input tokens|(\d+) in the messages|prompt is too long: (\d+)"
+    r"|input token count \((\d+)\)|request contains (\d+) tokens",
+    re.I,
+)
+UNSUPPORTED = re.compile(
+    r"unsupported|unrecogni[sz]ed|unknown|not supported|does not support|not"
+    r" (allowed|permitted)|extra (inputs|fields)|unexpected",
+    re.I,
+)
+CALL_FIELDS = {"index", "id", "type", "function"}
+FUNCTION_FIELDS = {"name", "arguments"}
+DELTA_FIELDS = {
+    "role",
+    "content",
+    "tool_calls",
+    "function_call",
+    "refusal",
+    "audio",
+    "annotations",
+    "reasoning_content",
+    "reasoning",
+}
+BAD_REQUEST = frozenset({
+    "invalid_request_error",
+    "context_length_exceeded",
+    "invalid_value",
+    "invalid_prompt",
+})
+
+
+class OutOfTime(Exception):
+  """Raised when waiting to retry a failed model call would exceed budget."""
+
+
+class CutOff(asyncio.TimeoutError):
+  """Raised when a streamed reply hits its step or task deadline."""
+
+
+class StreamBadRequest(openai.OpenAIError):
+  """Raised when an SSE stream reports a non-retryable 400-equivalent error."""
+
+
+class StreamCut(openai.OpenAIError):
+  """Raised when an SSE stream terminates before reporting a finish reason."""
+
+
+def clip_text(text: str, limit: int) -> str:
+  if len(text) <= limit:
+    return text
+  head = limit * 2 // 3
+  return (
+      f"{text[:head]}\n[... {len(text) - limit} characters cut ...]\n"
+      f"{text[-(limit - head):]}"
+  )
+
+
+def visible_text(text: str) -> str:
+  return re.sub(r"<think>.*?(</think>|$)", "", text or "", flags=re.S).strip()
+
+
+def parse_tool_arguments(call: dict[str, Any]) -> dict[str, Any] | str:
+  """Parses JSON tool arguments and canonicalizes `call["arguments"]` in place."""
+  def reject(constant: str) -> None:
+    raise ValueError(f"{constant} is not valid JSON")
+
+  try:
+    args = json.loads(call["arguments"] or "{}", parse_constant=reject)
+    if not isinstance(args, dict):
+      raise ValueError("arguments must be a JSON object")
+    call["arguments"] = (
+        json.dumps(args, ensure_ascii=False)
+        .encode("utf-8", "replace")
+        .decode("utf-8")
+    )
+    return args
+  except ValueError as exc:
+    call["arguments"] = "{}"
+    return f"error: invalid JSON object arguments ({exc}); retry the tool call"
+
+
+def _extra_fields(part: Any, known: set[str]) -> dict[str, Any]:
+  fields = getattr(part, "model_extra", None) or {}
+  return {k: v for k, v in fields.items() if k not in known and v is not None}
+
+
+def _thinking_blocks(
+    blocks: list[dict[str, Any]], new: list[Any]
+) -> list[dict[str, Any]]:
+  out = [dict(b) for b in blocks]
+  for b in new:
+    if not isinstance(b, dict):
+      continue
+    last = out[-1] if out else None
+    if (
+        last is None
+        or last.get("signature")
+        or last.get("data")
+        or b.get("data")
+        or last.get("type") != b.get("type")
+    ):
+      out.append(dict(b))
+      continue
+    last["thinking"] = (last.get("thinking") or "") + (b.get("thinking") or "")
+    if b.get("signature"):
+      last["signature"] = b["signature"]
+  return out
+
+
+def _merged(old: Any, new: Any, key: str = "") -> Any:
+  if key == "thinking_blocks" and isinstance(new, list):
+    return _thinking_blocks(old if isinstance(old, list) else [], new)
+  if isinstance(old, dict) and isinstance(new, dict):
+    return {**old, **{k: _merged(old.get(k), v, k) for k, v in new.items()}}
+  if isinstance(old, list) and isinstance(new, list):
+    return old + new
+  return new
+
+
+def _signed_block(block: Any) -> bool:
+  return isinstance(block, dict) and bool(
+      block.get("signature") or block.get("data")
+  )
+
+
+def _drop_unsigned_thinking(message: dict[str, Any]) -> dict[str, Any]:
+  if isinstance(message.get("thinking_blocks"), list):
+    message["thinking_blocks"] = [
+        b for b in message["thinking_blocks"] if _signed_block(b)
+    ]
+  fields = message.get("provider_specific_fields")
+  if isinstance(fields, dict) and isinstance(fields.get("thinking_blocks"), list):
+    message["provider_specific_fields"] = {
+        **fields,
+        "thinking_blocks": [
+            b for b in fields["thinking_blocks"] if _signed_block(b)
+        ],
+    }
+  return message
+
+
+def mark_claude_cache(
+    messages: list[dict[str, Any]], is_claude: bool
+) -> list[dict[str, Any]]:
+  """Marks system prompt and newest message with ephemeral cache breakpoints for Claude."""
+  if not is_claude or not messages:
+    return messages
+  out = list(messages)
+  for idx in {0, len(out) - 1}:
+    m = out[idx]
+    content = m.get("content")
+    if isinstance(content, str) and content:
+      out[idx] = {
+          **m,
+          "content": [{
+              "type": "text",
+              "text": content,
+              "cache_control": {"type": "ephemeral"},
+          }],
+      }
+    else:
+      out[idx] = {**m, "cache_control": {"type": "ephemeral"}}
+  return out
+
+
+def stream_error(error: Any) -> openai.OpenAIError:
+  def field(name: str) -> Any:
+    return error.get(name) if isinstance(error, dict) else getattr(error, name, None)
+
+  message = str(field("message") or "")
+  named = {field("type"), field("code")} & BAD_REQUEST
+  if named or CONTEXT_FULL.search(message):
+    return StreamBadRequest(message)
+  return StreamCut(f"stream error: {message}")
+
+
+def response_input(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+  items: list[dict[str, Any]] = []
+  for m in messages:
+    if m["role"] == "tool":
+      items.append({
+          "type": "function_call_output",
+          "call_id": m["tool_call_id"],
+          "output": m["content"],
+      })
+    elif m["role"] != "assistant":
+      items.append({"role": m["role"], "content": m["content"]})
+    elif "output_items" in m:
+      calls = iter(m.get("tool_calls") or [])
+      for item in m["output_items"]:
+        call = next(calls, None) if item.get("type") == "function_call" else None
+        if call:
+          item = {
+              **item,
+              "call_id": call["id"],
+              "name": call["function"]["name"],
+              "arguments": call["function"]["arguments"],
+          }
+        items.append(item)
+    else:
+      if m.get("content"):
+        items.append({"role": "assistant", "content": m["content"]})
+      for c in m.get("tool_calls") or []:
+        items.append({
+            "type": "function_call",
+            "call_id": c["id"],
+            "name": c["function"]["name"],
+            "arguments": c["function"]["arguments"],
+        })
+  return items
+
+
+def _chat_usage(usage: Any) -> Any:
+  if usage is None:
+    return None
+  details = getattr(usage, "input_tokens_details", None)
+  return types.SimpleNamespace(
+      prompt_tokens=usage.input_tokens or 0,
+      completion_tokens=usage.output_tokens or 0,
+      prompt_tokens_details=types.SimpleNamespace(
+          cached_tokens=getattr(details, "cached_tokens", 0) or 0
+      ),
+  )
+
+
+class Reply:
+  """Accumulates streamed chat completion deltas, tool calls, and provider extras."""
+
+  def __init__(self) -> None:
+    self.text = ""
+    self.reasoning = ""
+    self.calls: dict[int, dict[str, Any]] = {}
+    self.usage: Any = None
+    self.finish: str | None = None
+    self.extra: dict[str, Any] = {}
+    self._by_index: dict[int, int] = {}
+    self._by_id: dict[str, int] = {}
+    self._last: int | None = None
+
+  def add_call(self, part: Any) -> None:
+    index = getattr(part, "index", None)
+    call_id = getattr(part, "id", None) or ""
+    function = getattr(part, "function", None)
+    name = (getattr(function, "name", None) or "") if function else ""
+    key = self._by_index.get(index) if index is not None else None
+    if key is not None and call_id and self.calls[key]["id"] not in ("", call_id):
+      key = None
+    if key is not None and not call_id and name and self._another_call(self.calls[key], name):
+      key = None
+    if key is None and call_id:
+      key = self._by_id.get(call_id)
+    if (
+        key is None
+        and index is None
+        and not call_id
+        and self._last is not None
+        and not (name and self._another_call(self.calls[self._last], name))
+    ):
+      key = self._last
+    if key is None:
+      key = len(self.calls)
+      self.calls[key] = {
+          "id": "",
+          "name": "",
+          "arguments": "",
+          "extra": {},
+          "function_extra": {},
+      }
+    if index is not None:
+      self._by_index[index] = key
+    if call_id:
+      self._by_id[call_id] = key
+    call = self.calls[key]
+    call["id"] = call["id"] or call_id
+    call["name"] = call["name"] or name
+    call["arguments"] += (
+        (getattr(function, "arguments", None) or "") if function else ""
+    )
+    call["extra"] = _merged(call["extra"], _extra_fields(part, CALL_FIELDS))
+    if function:
+      call["function_extra"] = _merged(
+          call["function_extra"], _extra_fields(function, FUNCTION_FIELDS)
+      )
+    self._last = key
+
+  @staticmethod
+  def _another_call(call: dict[str, Any], name: str) -> bool:
+    if not call["name"]:
+      return False
+    if name != call["name"]:
+      return True
+    try:
+      return isinstance(json.loads(call["arguments"]), dict)
+    except ValueError:
+      return False
+
+  def message(self) -> dict[str, Any]:
+    msg: dict[str, Any] = {
+        **self.extra,
+        "role": "assistant",
+        "content": self.text or None,
+    }
+    if self.calls:
+      msg["tool_calls"] = [
+          {
+              **c["extra"],
+              "id": c["id"],
+              "type": "function",
+              "function": {
+                  **c["function_extra"],
+                  "name": c["name"],
+                  "arguments": c["arguments"],
+              },
+          }
+          for c in self.calls.values()
+      ]
+    if self.reasoning:
+      msg["reasoning_content"] = self.reasoning
+    return _drop_unsigned_thinking(msg)
+
+
+class ModelClient:
+  """Stateful streaming client handling retries, 400 recovery, and context compaction."""
+
+  def __init__(self, session: taskbridge.Session, config: Config) -> None:
+    self.session = session
+    self.config = config
+    self.sdk = openai.AsyncOpenAI(
+        base_url=config.model_base_url or None,
+        api_key=config.model_api_key,
+        max_retries=0,
+        timeout=900,
+    )
+    self.output_ceiling = config.max_output_tokens
+    self.max_output = self.output_ceiling
+    self.context_window: int | None = None
+    self.prompt_tokens = 0
+    self.token_limit = "max_completion_tokens"
+    self.allow_effort = True
+    self.responses = config.model_name.lower().startswith(RESPONSES_MODELS)
+    self.total_calls = 0
+    self.total_input_tokens = 0
+    self.total_output_tokens = 0
+    self.total_cache_read_tokens = 0
+
+  async def aclose(self) -> None:
+    await self.sdk.close()
+
+  def room(self) -> int | None:
+    if not self.context_window:
+      return None
+    return self.context_window - self.prompt_tokens - CONTEXT_MARGIN
+
+  def output_limit(self) -> int:
+    r = self.room()
+    if r is None:
+      return self.output_ceiling
+    return max(MIN_OUTPUT, min(self.output_ceiling, r))
+
+  def compact_threshold(self) -> int:
+    if not self.context_window:
+      return self.config.compact_at_tokens
+    room = min(self.output_ceiling, self.context_window // 2)
+    return max(
+        self.context_window // 4,
+        min(self.config.compact_at_tokens, self.context_window - room - CONTEXT_MARGIN),
+    )
+
+  @staticmethod
+  def estimate_tokens(messages: list[dict[str, Any]]) -> int:
+    return (
+        sum(
+            len(json.dumps({k: v for k, v in m.items() if k != "output_items"}))
+            for m in messages
+        )
+        // 4
+    )
+
+  def _learn_context(self, error: str) -> bool:
+    win = WINDOW_RE.search(error)
+    prm = PROMPT_RE.search(error)
+    if win:
+      self.context_window = int(next(g for g in win.groups() if g))
+    if prm:
+      self.prompt_tokens = int(next(g for g in prm.groups() if g))
+    return bool(prm and self.context_window)
+
+  def _use_responses(self, error: str) -> bool:
+    if self.responses or not RESPONSES_ONLY.search(error):
+      return False
+    self.responses = True
+    return True
+
+  def _use_max_tokens(self, error: str) -> bool:
+    if (
+        self.token_limit != "max_completion_tokens"
+        or "max_completion_tokens" not in error
+        or not UNSUPPORTED.search(error)
+    ):
+      return False
+    self.token_limit = "max_tokens"
+    return True
+
+  def _drop_effort(self, error: str) -> bool:
+    if not self.allow_effort or not re.search(r"reasoning[._]effort", error):
+      return False
+    self.allow_effort = False
+    return True
+
+  def _shrink_output(self, error: str) -> bool:
+    if UNSUPPORTED.search(error):
+      return False
+    lim = re.search(r"(\d+)\s*\(exclusive\)", error)
+    stated = re.search(
+        r"at most (\d+)|(\d+), which is the maximum|maximum (?:allowed )?"
+        r"(?:number of )?(?:output|completion) tokens (?:is |of )?(\d+)",
+        error,
+        re.I,
+    )
+    if lim:
+      new = int(lim.group(1)) - 1
+    elif stated:
+      new = int(next(g for g in stated.groups() if g))
+    elif re.search(
+        r"max_?(completion_)?tokens|maxOutputTokens|output tokens", error, re.I
+    ):
+      new = self.max_output // 2
+    else:
+      return False
+    if new >= self.max_output or new < MIN_OUTPUT:
+      return False
+    self.output_ceiling = new
+    return True
+
+  async def record_usage(
+      self, reply: Reply, messages: list[dict[str, Any]]
+  ) -> None:
+    self.total_calls += 1
+    if reply.usage is None:
+      self.prompt_tokens = self.estimate_tokens(messages)
+      return
+    inp = int(reply.usage.prompt_tokens or 0)
+    out = int(reply.usage.completion_tokens or 0)
+    details = getattr(reply.usage, "prompt_tokens_details", None)
+    cached = int(getattr(details, "cached_tokens", 0) or 0)
+    self.prompt_tokens = inp
+    self.total_input_tokens += inp
+    self.total_output_tokens += out
+    self.total_cache_read_tokens += cached
+    await self.session.usage(self.config.model_name, inp, out, cached)
+
+  def _effort_kwargs(self, role: str) -> dict[str, Any]:
+    if not self.allow_effort:
+      return {}
+    level = self.config.effort_for_role(role)
+    return {"reasoning_effort": level} if level else {}
+
+  async def stream_once(
+      self,
+      messages: list[dict[str, Any]],
+      tools: list[dict[str, Any]],
+      tool_choice: str,
+      reserve_sec: float,
+      role: str = "solver",
+      head: str | None = None,
+  ) -> Reply:
+    """Streams one completion bounded by `session.time_left() - reserve_sec`."""
+    left = self.session.time_left()
+    if left is not None and left <= reserve_sec:
+      raise CutOff()
+    self.max_output = self.output_limit()
+    reply = Reply()
+
+    async def read() -> None:
+      if self.responses:
+        await self._stream_responses(reply, messages, tools, tool_choice, role)
+        return
+      kwargs: dict[str, Any] = {
+          "model": self.config.model_name,
+          "messages": mark_claude_cache(messages, self.config.is_claude),
+          "stream": True,
+          "stream_options": {"include_usage": True},
+          **self._effort_kwargs(role),
+          self.token_limit: self.max_output,
+      }
+      if tools:
+        kwargs["tools"] = tools
+        kwargs["tool_choice"] = tool_choice
+      stream = await self.sdk.chat.completions.create(**kwargs)
+      async for chunk in stream:
+        reply.usage = chunk.usage or reply.usage
+        if not chunk.choices:
+          continue
+        delta = chunk.choices[0].delta
+        reply.finish = chunk.choices[0].finish_reason or reply.finish
+        reply.text += delta.content or ""
+        reply.reasoning += (
+            getattr(delta, "reasoning_content", None)
+            or getattr(delta, "reasoning", None)
+            or ""
+        )
+        reply.extra = _merged(reply.extra, _extra_fields(delta, DELTA_FIELDS))
+        for part in delta.tool_calls or []:
+          reply.add_call(part)
+
+    timeout = None if left is None else max(1.0, left - reserve_sec)
+    read_task = asyncio.create_task(read())
+    cancel_task = asyncio.create_task(self.session.cancelled.wait())
+    try:
+      done, _ = await asyncio.wait(
+          {read_task, cancel_task},
+          timeout=timeout,
+          return_when=asyncio.FIRST_COMPLETED,
+      )
+      if cancel_task in done and self.session.cancelled.is_set():
+        read_task.cancel()
+        await asyncio.gather(read_task, return_exceptions=True)
+        if head is not None:
+          partial = visible_text(head + reply.text)
+          if partial:
+            self.session.final_message = partial
+        raise taskbridge.Cancelled()
+      if read_task not in done:
+        read_task.cancel()
+        await asyncio.gather(read_task, return_exceptions=True)
+        if head is not None:
+          partial = visible_text(head + reply.text)
+          if partial:
+            self.session.final_message = partial
+        raise CutOff() from None
+      # Re-raise any exception from read_task
+      read_task.result()
+    except asyncio.CancelledError:
+      read_task.cancel()
+      await asyncio.gather(read_task, return_exceptions=True)
+      if head is not None:
+        partial = visible_text(head + reply.text)
+        if partial:
+          self.session.final_message = partial
+      raise
+    except openai.APIError as exc:
+      said = {
+          "message": getattr(exc, "message", None) or str(exc),
+          "type": getattr(exc, "type", None),
+          "code": getattr(exc, "code", None),
+      }
+      if isinstance(exc, openai.APIStatusError) or isinstance(
+          stream_error(said), StreamCut
+      ):
+        raise
+      raise StreamBadRequest(said["message"]) from exc
+    finally:
+      cancel_task.cancel()
+      await asyncio.gather(cancel_task, return_exceptions=True)
+
+    for idx, call in reply.calls.items():
+      call["id"] = call["id"] or f"call_{idx}_{len(messages)}"
+      call["name"] = call["name"].split("<|")[0].strip()
+    return reply
+
+  async def _stream_responses(
+      self,
+      reply: Reply,
+      messages: list[dict[str, Any]],
+      tools: list[dict[str, Any]],
+      tool_choice: str,
+      role: str,
+  ) -> None:
+    effort = self._effort_kwargs(role).get("reasoning_effort")
+    kwargs: dict[str, Any] = {
+        "model": self.config.model_name,
+        "input": response_input(messages),
+        "stream": True,
+        "store": False,
+        "include": ["reasoning.encrypted_content"],
+        "max_output_tokens": self.max_output,
+    }
+    if tools:
+      kwargs["tools"] = [
+          {"type": "function", **t["function"], "strict": False} for t in tools
+      ]
+      kwargs["tool_choice"] = tool_choice
+    if effort:
+      kwargs["reasoning"] = {"effort": effort}
+    stream = await self.sdk.responses.create(**kwargs)
+    async for event in stream:
+      kind = getattr(event, "type", "")
+      if kind == "response.output_text.delta":
+        reply.text += event.delta or ""
+      elif kind in ("error", "response.failed"):
+        raise stream_error(
+            getattr(getattr(event, "response", None), "error", None) or event
+        )
+      elif kind in ("response.completed", "response.incomplete"):
+        done = event.response
+        items = [i.model_dump(exclude_none=True) for i in done.output or []]
+        reply.extra = {"output_items": items}
+        reply.text = "".join(
+            part.get("text", "")
+            for item in items
+            if item.get("type") == "message"
+            for part in item.get("content") or []
+            if part.get("type") == "output_text"
+        )
+        for item in items:
+          if item.get("type") == "function_call":
+            reply.calls[len(reply.calls)] = {
+                "id": item.get("call_id") or "",
+                "name": item.get("name") or "",
+                "arguments": item.get("arguments") or "",
+                "extra": {},
+                "function_extra": {},
+            }
+        reply.usage = _chat_usage(done.usage)
+        reason = getattr(done.incomplete_details, "reason", None)
+        if kind == "response.completed":
+          reply.finish = "tool_calls" if reply.calls else "stop"
+        else:
+          reply.finish = reason if reason == "content_filter" else "length"
+
+  async def complete(
+      self,
+      messages: list[dict[str, Any]],
+      tools: list[dict[str, Any]],
+      tool_choice: str = "auto",
+      reserve_sec: float = 180.0,
+      role: str = "solver",
+      head: str | None = None,
+      compact_fn: Any = None,
+  ) -> Reply:
+    """Completes one streaming call with full 400 recovery and transient backoff."""
+    waits = iter(RETRY_WAITS)
+    while True:
+      try:
+        reply = await self.stream_once(
+            messages, tools, tool_choice, reserve_sec, role=role, head=head
+        )
+        if reply.finish is None:
+          raise StreamCut("stream ended without a finish_reason")
+        await self.record_usage(reply, messages)
+        return reply
+      except openai.APIStatusError as exc:
+        if exc.status_code == 400 and await self._remedy(
+            str(exc), messages, compact_fn
+        ):
+          continue
+        if not (exc.status_code in (408, 409, 429) or exc.status_code >= 500):
+          raise
+        failure: Exception = exc
+      except StreamBadRequest as exc:
+        if await self._remedy(str(exc), messages, compact_fn):
+          continue
+        raise
+      except (openai.APIError, StreamCut) as exc:
+        failure = exc
+
+      wait = next(waits, None)
+      if wait is None:
+        raise failure
+      left = self.session.time_left()
+      if left is not None and left - wait < reserve_sec:
+        await self.session.log(
+            f"model call failed ({str(failure)[:250]}); no time left to wait {wait}s"
+        )
+        raise OutOfTime(str(failure)[:250]) from failure
+      await self.session.log(
+          f"model call failed ({str(failure)[:250]}); retrying in {wait}s"
+      )
+      await asyncio.sleep(wait)
+
+  async def _remedy(
+      self, error: str, messages: list[dict[str, Any]], compact_fn: Any
+  ) -> bool:
+    if CONTEXT_FULL.search(error):
+      sent = self.max_output
+      measured = self._learn_context(error)
+      if measured and (self.room() or 0) >= MIN_OUTPUT and self.output_limit() < sent:
+        return True
+      if compact_fn is not None and await compact_fn(messages, force=True):
+        return True
+      if not measured and self.output_limit() < sent:
+        return True
+      return self.cut_unread(messages)
+    return (
+        self._use_responses(error)
+        or self._use_max_tokens(error)
+        or self._drop_effort(error)
+        or self._shrink_output(error)
+    )
+
+  @staticmethod
+  def unread_tool_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    last_asst = max(
+        (i for i, m in enumerate(messages) if m["role"] == "assistant"),
+        default=0,
+    )
+    return [m for m in messages[last_asst:] if m["role"] == "tool"]
+
+  def cut_unread(self, messages: list[dict[str, Any]]) -> bool:
+    unread = [
+        m
+        for m in self.unread_tool_messages(messages)
+        if len(m.get("content") or "") > 2 * UNREAD_KEEP
+    ]
+    if not unread:
+      return False
+    share: int | None = None
+    if self.context_window:
+      rest = (
+          self.estimate_tokens(messages)
+          - sum(len(m["content"]) for m in unread) // 4
+      )
+      share = (self.compact_threshold() - rest) * 4 // len(unread)
+    for m in unread:
+      size = len(m["content"])
+      keep = size // 2 if share is None or share >= size - 100 else share
+      m["content"] = clip_text(m["content"], max(UNREAD_KEEP, keep))
+    self.prompt_tokens = self.estimate_tokens(messages)
+    return True

@@ -1,0 +1,391 @@
+"""Structured in-memory state for fact tracking, checklists, snapshots, and safety guards.
+
+All state lives inside the harness process (never written into task deliverable
+directories) so private scratch structures never pollute graded outputs.
+"""
+
+from __future__ import annotations
+
+import collections
+import dataclasses
+import hashlib
+import json
+import re
+from typing import Any
+
+
+@dataclasses.dataclass
+class RequirementRecord:
+  """One extracted requirement linking instruction source to validation and output."""
+
+  req_id: str
+  description: str
+  deliverable_path: str = ""
+  expected_format: str = ""
+  units_or_rounding: str = ""
+  source: str = ""
+  explicit: bool = True
+  validation_plan: str = ""
+  status: str = "pending"  # pending | verified | failed | unknown
+  notes: str = ""
+
+
+@dataclasses.dataclass
+class FactRecord:
+  """One tracked engineering fact with provenance, revision authority, and dependents."""
+
+  fact_id: str
+  key: str
+  value: str
+  unit: str = ""
+  source_locator: str = ""
+  revision: str = ""
+  authority: str = "working"  # issued | addendum | contract | draft | working
+  scope: str = ""
+  confidence: str = "verified"  # verified | tentative | unknown | superseded
+  competing_readings: list[str] = dataclasses.field(default_factory=list)
+  dependents: list[str] = dataclasses.field(default_factory=list)
+  stale: bool = False
+
+
+@dataclasses.dataclass
+class SnapshotRecord:
+  """Metadata for a snapshotted deliverable set stored under /tmp scratch."""
+
+  snapshot_id: str
+  label: str
+  paths: list[str]
+  audit_passed: bool
+  hard_defect_count: int
+  warning_count: int
+
+
+class RequirementChecklist:
+  """Tracks all explicit requirements, assumptions, and expected deliverable paths."""
+
+  def __init__(self) -> None:
+    self.items: dict[str, RequirementRecord] = {}
+
+  def upsert(
+      self,
+      req_id: str,
+      description: str,
+      deliverable_path: str = "",
+      expected_format: str = "",
+      units_or_rounding: str = "",
+      source: str = "",
+      explicit: bool = True,
+      validation_plan: str = "",
+      status: str = "pending",
+      notes: str = "",
+  ) -> RequirementRecord:
+    req_id = req_id.strip() or f"REQ-{len(self.items) + 1}"
+    rec = RequirementRecord(
+        req_id=req_id,
+        description=description.strip(),
+        deliverable_path=deliverable_path.strip(),
+        expected_format=expected_format.strip(),
+        units_or_rounding=units_or_rounding.strip(),
+        source=source.strip(),
+        explicit=bool(explicit),
+        validation_plan=validation_plan.strip(),
+        status=status if status in ("pending", "verified", "failed", "unknown") else "pending",
+        notes=notes.strip(),
+    )
+    self.items[req_id] = rec
+    return rec
+
+  def deliverable_paths(self) -> list[str]:
+    seen: list[str] = []
+    for rec in self.items.values():
+      if rec.deliverable_path and rec.deliverable_path not in seen:
+        seen.append(rec.deliverable_path)
+    return seen
+
+  def render_compact(self, limit: int = 40) -> str:
+    if not self.items:
+      return "(no structured requirements recorded yet)"
+    lines = []
+    for rec in list(self.items.values())[:limit]:
+      kind = "EXPLICIT" if rec.explicit else "ASSUMPTION"
+      path = f" -> {rec.deliverable_path}" if rec.deliverable_path else ""
+      fmt = f" [{rec.expected_format}]" if rec.expected_format else ""
+      lines.append(
+          f"- [{rec.req_id}] ({kind}, {rec.status}){path}{fmt}: {rec.description}"
+          + (f" | check: {rec.validation_plan}" if rec.validation_plan else "")
+      )
+    return "\n".join(lines)
+
+
+class FactLedger:
+  """Single source of verified engineering facts with revision-driven invalidation."""
+
+  def __init__(self) -> None:
+    self.facts: dict[str, FactRecord] = {}
+    self.superseded_values: dict[str, list[dict[str, str]]] = {}
+
+  def record(
+      self,
+      fact_id: str,
+      key: str,
+      value: str,
+      unit: str = "",
+      source_locator: str = "",
+      revision: str = "",
+      authority: str = "working",
+      scope: str = "",
+      confidence: str = "verified",
+      competing_readings: list[str] | None = None,
+      dependents: list[str] | None = None,
+  ) -> tuple[FactRecord, list[str]]:
+    """Records or updates a fact; if value changes, invalidates dependents."""
+    fact_id = fact_id.strip() or f"F-{len(self.facts) + 1}"
+    previous = self.facts.get(fact_id)
+    invalidated: list[str] = []
+    if previous is not None and previous.value != str(value):
+      # Keep old value in superseded registry so export auditor can flag stale
+      # numbers that still linger in delivered files after a revision update.
+      self.superseded_values.setdefault(fact_id, []).append({
+          "key": previous.key,
+          "old_value": previous.value,
+          "new_value": str(value),
+          "old_revision": previous.revision,
+          "new_revision": revision.strip(),
+      })
+      invalidated = self.invalidate_dependents(fact_id)
+    rec = FactRecord(
+        fact_id=fact_id,
+        key=key.strip(),
+        value=str(value).strip(),
+        unit=unit.strip(),
+        source_locator=source_locator.strip(),
+        revision=revision.strip(),
+        authority=authority.strip() or "working",
+        scope=scope.strip(),
+        confidence=confidence.strip() or "verified",
+        competing_readings=[str(x) for x in (competing_readings or [])],
+        dependents=[str(x) for x in (dependents or (previous.dependents if previous else []))],
+        stale=False,
+    )
+    self.facts[fact_id] = rec
+    return rec, invalidated
+
+  def invalidate_dependents(self, fact_id: str) -> list[str]:
+    """Transitively marks all facts depending on `fact_id` as stale."""
+    visited: list[str] = []
+    queue = collections.deque([fact_id])
+    seen = {fact_id}
+    while queue:
+      cur = queue.popleft()
+      rec = self.facts.get(cur)
+      if not rec:
+        continue
+      for dep in rec.dependents:
+        if dep not in seen:
+          seen.add(dep)
+          if dep in self.facts:
+            self.facts[dep].stale = True
+            visited.append(dep)
+          queue.append(dep)
+    return visited
+
+  def invalidate(self, fact_id: str, reason: str = "") -> list[str]:
+    """Marks `fact_id` and all transitive dependents as stale."""
+    affected: list[str] = []
+    if fact_id in self.facts:
+      self.facts[fact_id].stale = True
+      if reason:
+        self.facts[fact_id].competing_readings.append(f"invalidated: {reason}")
+      affected.append(fact_id)
+    affected.extend(self.invalidate_dependents(fact_id))
+    return affected
+
+  def active_facts(self) -> list[FactRecord]:
+    return [
+        f
+        for f in self.facts.values()
+        if not f.stale and f.confidence != "superseded"
+    ]
+
+  def stale_facts(self) -> list[FactRecord]:
+    return [f for f in self.facts.values() if f.stale]
+
+  def superseded_entries(self) -> list[dict[str, str]]:
+    out: list[dict[str, str]] = []
+    for entries in self.superseded_values.values():
+      out.extend(entries)
+    return out
+
+  def render_compact(self, limit: int = 50) -> str:
+    if not self.facts:
+      return "(no facts recorded yet)"
+    lines = []
+    for f in list(self.facts.values())[:limit]:
+      flags = []
+      if f.stale:
+        flags.append("STALE")
+      if f.competing_readings:
+        flags.append(f"competing={len(f.competing_readings)}")
+      flag_str = f" [{' '.join(flags)}]" if flags else ""
+      unit_str = f" {f.unit}" if f.unit else ""
+      rev_str = f" rev={f.revision}" if f.revision else ""
+      lines.append(
+          f"- [{f.fact_id}]{flag_str} {f.key} = {f.value}{unit_str}"
+          f" ({f.authority}{rev_str}, src={f.source_locator}, conf={f.confidence})"
+      )
+    return "\n".join(lines)
+
+
+# Heuristic patterns identifying MCP tools that mutate external simulated state
+# (sending emails, creating/closing work packages, updating tickets/calendar).
+MUTATING_MCP_RE = re.compile(
+    r"(send|reply|forward|create|delete|remove|update|edit|post|submit|close|"
+    r"open|approve|reject|schedule|book|issue|publish|assign|write|put|patch)",
+    re.I,
+)
+
+
+class ActionLedger:
+  """Tracks MCP tool invocations to prevent duplicate external side effects on retry."""
+
+  def __init__(self) -> None:
+    self.calls: dict[str, dict[str, Any]] = {}
+
+  @staticmethod
+  def is_mutating_tool(tool_name: str) -> bool:
+    return bool(MUTATING_MCP_RE.search(tool_name))
+
+  @staticmethod
+  def signature(tool_name: str, arguments: dict[str, Any]) -> str:
+    canonical = json.dumps(
+        {"tool": tool_name, "arguments": arguments},
+        sort_keys=True,
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(canonical.encode("utf-8", "replace")).hexdigest()[:16]
+
+  def check_duplicate(
+      self, tool_name: str, arguments: dict[str, Any]
+  ) -> dict[str, Any] | None:
+    if not self.is_mutating_tool(tool_name):
+      return None
+    sig = self.signature(tool_name, arguments)
+    return self.calls.get(sig)
+
+  def record_success(
+      self, tool_name: str, arguments: dict[str, Any], result_preview: str
+  ) -> None:
+    if not self.is_mutating_tool(tool_name):
+      return
+    sig = self.signature(tool_name, arguments)
+    self.calls[sig] = {
+        "tool": tool_name,
+        "signature": sig,
+        "result_preview": result_preview[:300],
+    }
+
+  def render_compact(self) -> str:
+    if not self.calls:
+      return "(no external state-mutating MCP actions executed)"
+    return "\n".join(
+        f"- {c['tool']} (sig={c['signature']}): {c['result_preview'][:120]}"
+        for c in self.calls.values()
+    )
+
+
+class LoopDetector:
+  """Detects no-progress repetitive tool calls and failing command loops."""
+
+  def __init__(self, repeat_limit: int = 4) -> None:
+    self.repeat_limit = max(2, repeat_limit)
+    self._recent: collections.deque[tuple[str, bool]] = collections.deque(
+        maxlen=12
+    )
+
+  def observe(self, tool_name: str, args: dict[str, Any], failed: bool) -> str | None:
+    sig_raw = json.dumps(
+        {"tool": tool_name, "args": args}, sort_keys=True, ensure_ascii=False
+    )
+    sig = hashlib.sha256(sig_raw.encode("utf-8", "replace")).hexdigest()[:12]
+    self._recent.append((f"{tool_name}:{sig}", failed))
+
+    same_count = sum(1 for item, _ in self._recent if item == f"{tool_name}:{sig}")
+    if same_count >= self.repeat_limit:
+      return (
+          f"[LOOP GUARD] Tool call `{tool_name}` with identical arguments has"
+          f" repeated {same_count} times recently. Stop repeating this call,"
+          " inspect the root cause differently, or move to the next step."
+      )
+    recent_tail = list(self._recent)[-self.repeat_limit :]
+    if len(recent_tail) == self.repeat_limit and all(f for _, f in recent_tail):
+      return (
+          f"[LOOP GUARD] The last {self.repeat_limit} consecutive tool calls"
+          " failed. Pause, check available files/tools/syntax, and change"
+          " strategy before issuing another command."
+      )
+    return None
+
+
+class WorkspaceState:
+  """Aggregates all per-session structured state for one task."""
+
+  def __init__(self, session_id: str, repeat_limit: int = 4) -> None:
+    safe_sid = re.sub(r"[^A-Za-z0-9_-]", "", session_id)[:24] or "session"
+    self.scratch_dir = f"/tmp/.ple_scratch_{safe_sid}"
+    self.checklist = RequirementChecklist()
+    self.facts = FactLedger()
+    self.actions = ActionLedger()
+    self.loop_detector = LoopDetector(repeat_limit=repeat_limit)
+    self.modified_paths: list[str] = []
+    self.snapshots: list[SnapshotRecord] = []
+    self.best_snapshot: SnapshotRecord | None = None
+    self.last_audit: dict[str, Any] | None = None
+    self.preflight_summary: str = ""
+
+  def mark_modified(self, path: str) -> None:
+    if path and not path.startswith(self.scratch_dir) and path not in self.modified_paths:
+      self.modified_paths.append(path)
+
+  def candidate_deliverable_paths(self) -> list[str]:
+    paths: list[str] = []
+    for p in self.checklist.deliverable_paths() + self.modified_paths:
+      if p and not p.startswith(self.scratch_dir) and p not in paths:
+        paths.append(p)
+    return paths
+
+  def register_snapshot(
+      self,
+      snapshot_id: str,
+      label: str,
+      paths: list[str],
+      audit_passed: bool,
+      hard_defect_count: int,
+      warning_count: int,
+  ) -> SnapshotRecord:
+    rec = SnapshotRecord(
+        snapshot_id=snapshot_id,
+        label=label,
+        paths=list(paths),
+        audit_passed=audit_passed,
+        hard_defect_count=hard_defect_count,
+        warning_count=warning_count,
+    )
+    self.snapshots.append(rec)
+    # Keep best valid snapshot (fewest hard defects, then fewest warnings, then newest).
+    if self.best_snapshot is None or (
+        (rec.hard_defect_count, rec.warning_count)
+        <= (self.best_snapshot.hard_defect_count, self.best_snapshot.warning_count)
+    ):
+      self.best_snapshot = rec
+    return rec
+
+  def render_compaction_anchor(self) -> str:
+    """Compact structured state block preserved across context compaction."""
+    return "\n\n".join([
+        "### Preserved Requirement Checklist\n" + self.checklist.render_compact(),
+        "### Preserved Fact Ledger\n" + self.facts.render_compact(),
+        "### Modified / Candidate Deliverable Paths\n"
+        + ("\n".join(f"- {p}" for p in self.candidate_deliverable_paths()) or "(none)"),
+        "### Executed State-Mutating MCP Actions (DO NOT DUPLICATE)\n"
+        + self.actions.render_compact(),
+    ])

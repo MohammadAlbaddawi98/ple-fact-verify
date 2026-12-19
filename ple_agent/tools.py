@@ -1,0 +1,684 @@
+"""Container, MCP, and structured engineering state tools for the harness.
+
+Enforces read-only isolation for the independent blind verifier, atomic file
+writes, external-action idempotency for mutating MCP calls, and deterministic
+reopened-deliverable auditing.
+"""
+
+from __future__ import annotations
+
+import json
+import posixpath
+import re
+import secrets
+import shlex
+from typing import Any
+
+import taskbridge
+
+from ple_agent import audit
+from ple_agent.client import clip_text
+from ple_agent.config import Config
+from ple_agent.state import WorkspaceState
+
+
+def tool_spec(
+    name: str, description: str, required: list[str], /, **properties: Any
+) -> dict[str, Any]:
+  return {
+      "type": "function",
+      "function": {
+          "name": name,
+          "description": description,
+          "parameters": {
+              "type": "object",
+              "properties": properties,
+              "required": required,
+          },
+      },
+  }
+
+
+def unique_tool_name(name: str, taken: Any) -> str:
+  candidate, n = name[:64], 1
+  while candidate in taken:
+    n += 1
+    candidate = f"{name[:63 - len(str(n))]}_{n}"
+  return candidate
+
+
+BASE_READ_TOOLS = [
+    tool_spec(
+        "bash",
+        "Run a bash command in the task container starting in workdir. Each call"
+        " starts a fresh shell; only files persist.",
+        ["command"],
+        command={"type": "string"},
+        timeout_sec={
+            "type": "integer",
+            "description": "Command timeout in seconds (default 120, max 600).",
+        },
+    ),
+    tool_spec(
+        "read_file",
+        "Read a UTF-8 text file from the task container.",
+        ["path"],
+        path={"type": "string"},
+    ),
+    tool_spec(
+        "audit_deliverables",
+        "Deterministically reopen delivered files on disk and check existence,"
+        " non-symlink regular file, size limit, XLSX formula errors and stale"
+        " cached values, ZIP integrity + nested files, PDF/DOCX extractable"
+        " text and placeholders, IFC/DXF/JSON/CSV/PY syntax, and superseded"
+        " revision values from the Fact Ledger.",
+        [],
+        paths={
+            "type": "array",
+            "items": {"type": "string"},
+            "description": (
+                "Optional list of deliverable paths to audit. Defaults to all"
+                " recorded requirement and modified paths."
+            ),
+        },
+    ),
+]
+
+WRITE_TOOLS = [
+    tool_spec(
+        "write_file",
+        "Create or overwrite a text file in the task container atomically;"
+        " parent directories are created automatically.",
+        ["path", "content"],
+        path={"type": "string"},
+        content={"type": "string"},
+        append={
+            "type": "boolean",
+            "description": "Append to the file instead of overwriting.",
+        },
+    ),
+    tool_spec(
+        "edit_file",
+        "Replace exact text in a file. old_text must match uniquely unless"
+        " replace_all is true.",
+        ["path", "old_text", "new_text"],
+        path={"type": "string"},
+        old_text={"type": "string"},
+        new_text={"type": "string"},
+        replace_all={"type": "boolean"},
+    ),
+]
+
+STATE_TOOLS = [
+    tool_spec(
+        "record_requirement",
+        "Register or update a requirement in the structured Requirement Checklist"
+        " (stored in harness memory, never in task deliverables).",
+        ["req_id", "description"],
+        req_id={"type": "string"},
+        description={"type": "string"},
+        deliverable_path={"type": "string"},
+        expected_format={"type": "string"},
+        units_or_rounding={"type": "string"},
+        source={"type": "string"},
+        explicit={"type": "boolean"},
+        validation_plan={"type": "string"},
+        status={
+            "type": "string",
+            "enum": ["pending", "verified", "failed", "unknown"],
+        },
+        notes={"type": "string"},
+    ),
+    tool_spec(
+        "record_fact",
+        "Record or update a verified engineering fact with value, unit, source"
+        " locator, revision, authority, confidence, competing readings, and"
+        " dependent fact IDs. Updating a value automatically invalidates"
+        " dependents and records the old value as superseded.",
+        ["fact_id", "key", "value"],
+        fact_id={"type": "string"},
+        key={"type": "string"},
+        value={"type": "string"},
+        unit={"type": "string"},
+        source_locator={"type": "string"},
+        revision={"type": "string"},
+        authority={
+            "type": "string",
+            "enum": ["issued", "addendum", "contract", "draft", "working"],
+        },
+        scope={"type": "string"},
+        confidence={
+            "type": "string",
+            "enum": ["verified", "tentative", "unknown", "superseded"],
+        },
+        competing_readings={"type": "array", "items": {"type": "string"}},
+        dependents={"type": "array", "items": {"type": "string"}},
+    ),
+    tool_spec(
+        "invalidate_fact",
+        "Invalidate a fact and all transitive dependent facts when a governing"
+        " revision or calculation changes.",
+        ["fact_id"],
+        fact_id={"type": "string"},
+        reason={"type": "string"},
+    ),
+    tool_spec(
+        "snapshot_deliverables",
+        "Save a verified candidate snapshot of current deliverables to scratch"
+        " storage outside deliverable directories so bad edits can be rolled"
+        " back.",
+        ["label"],
+        label={"type": "string"},
+        paths={"type": "array", "items": {"type": "string"}},
+    ),
+    tool_spec(
+        "rollback_deliverables",
+        "Atomically restore a previously snapshotted valid deliverable set.",
+        [],
+        snapshot_id={
+            "type": "string",
+            "description": "Snapshot ID to restore (defaults to best valid snapshot).",
+        },
+    ),
+]
+
+MCP_CATALOG_TOOLS = [
+    tool_spec(
+        "mcp_find",
+        "Search task MCP tool descriptions and parameter schemas.",
+        ["query"],
+        query={"type": "string"},
+    ),
+    tool_spec(
+        "mcp_call",
+        "Invoke one of the task's MCP tools by exact listed name.",
+        ["tool", "arguments"],
+        tool={"type": "string"},
+        arguments={"type": "object"},
+    ),
+]
+
+
+class MCPServerWrapper(taskbridge.MCPClient):
+  """Streamable HTTP MCP client for a single task application server."""
+
+  def __init__(
+      self, session: taskbridge.Session, spec: dict[str, Any], result_limit: int
+  ) -> None:
+    super().__init__(session, spec["url"], client="ple-fact-verify")
+    self.name = spec["name"]
+    self.result_limit = result_limit
+    self.tools: list[dict[str, Any]] = []
+
+  async def start(self) -> None:
+    await self.initialize()
+    self.tools = await self.list_tools()
+
+  async def call(self, name: str, arguments: dict[str, Any]) -> str:
+    result = await self.call_tool(name, arguments)
+    parts: list[str] = []
+    content = (
+        result.get("content") if isinstance(result.get("content"), list) else []
+    )
+    for item in content:
+      kind = item.get("type") if isinstance(item, dict) else None
+      if kind == "text":
+        parts.append(str(item.get("text", "")))
+      elif kind == "resource":
+        parts.append(json.dumps(item.get("resource"))[: self.result_limit])
+      elif kind == "resource_link":
+        parts.append(json.dumps(item)[: self.result_limit])
+      else:
+        parts.append(f"[{kind or 'unknown'} content not shown]")
+    if not parts and result.get("structuredContent") is not None:
+      parts.append(json.dumps(result["structuredContent"]))
+    text = "\n".join(parts) or "(no content)"
+    return f"error: {text}" if result.get("isError") else text
+
+
+class ToolExecutor:
+  """Executes container, MCP, and state tools with safety and idempotency guards."""
+
+  def __init__(
+      self,
+      session: taskbridge.Session,
+      config: Config,
+      state: WorkspaceState,
+      finish_margin_sec: float,
+  ) -> None:
+    self.session = session
+    self.config = config
+    self.state = state
+    self.finish_margin_sec = finish_margin_sec
+    self.mcp_map: dict[str, tuple[MCPServerWrapper, dict[str, Any]]] = {}
+    self.mcp_direct_functions: list[dict[str, Any]] = []
+    self.mcp_use_catalog = False
+    self.mcp_prompt_section = ""
+
+  def resolve_path(self, path: str) -> str:
+    if path.startswith("/"):
+      return posixpath.normpath(path)
+    return posixpath.normpath(posixpath.join(self.session.workdir, path))
+
+  async def connect_mcp(self) -> str:
+    """Connects to all declared task MCP servers and sets direct vs catalog mode."""
+    for spec in self.session.mcp_servers:
+      server = MCPServerWrapper(
+          self.session, spec, self.config.tool_result_chars
+      )
+      try:
+        await server.start()
+      except (taskbridge.TaskError, RuntimeError, ValueError) as exc:
+        await self.session.log(f"MCP server {server.name} unavailable: {exc}")
+        continue
+      for t in server.tools:
+        raw_name = re.sub(r"[^A-Za-z0-9_-]", "_", f"{server.name}__{t['name']}")
+        self.mcp_map[unique_tool_name(raw_name, self.mcp_map)] = (server, t)
+      await self.session.log(
+          f"MCP server {server.name}: connected ({len(server.tools)} tools)"
+      )
+    if not self.mcp_map:
+      self.mcp_prompt_section = ""
+      return ""
+    functions = [
+        {
+            "type": "function",
+            "function": {
+                "name": name,
+                "description": (t.get("description") or t["name"])[:1024],
+                "parameters": (
+                    {
+                        k: v
+                        for k, v in (t.get("inputSchema") or {}).items()
+                        if k != "$schema"
+                    }
+                    or {"type": "object", "properties": {}}
+                ),
+            },
+        }
+        for name, (_, t) in self.mcp_map.items()
+    ]
+    base_count = len(BASE_READ_TOOLS) + len(WRITE_TOOLS) + len(STATE_TOOLS)
+    if (
+        len(json.dumps(functions)) <= self.config.direct_mcp_chars
+        and base_count + len(functions) <= self.config.max_tools
+    ):
+      self.mcp_direct_functions = functions
+      self.mcp_use_catalog = False
+      self.mcp_prompt_section = (
+          "\n\nTask MCP tools are directly available as `<server>__<tool>`."
+          " Before invoking any state-mutating MCP action (send, create,"
+          " close, update), verify evidence and never duplicate prior actions."
+      )
+    else:
+      self.mcp_direct_functions = []
+      self.mcp_use_catalog = True
+      by_server: dict[str, list[str]] = {}
+      for name, (srv, _) in self.mcp_map.items():
+        by_server.setdefault(srv.name, []).append(name)
+      catalog = "\n".join(
+          f"- {srv}: {', '.join(names)}" for srv, names in by_server.items()
+      )
+      self.mcp_prompt_section = (
+          "\n\nTask MCP servers are available via `mcp_find` (inspect schema)"
+          f" and `mcp_call` (invoke):\n{catalog}"
+      )
+    return self.mcp_prompt_section
+
+  def solver_tools(self, include_state_tools: bool = True) -> list[dict[str, Any]]:
+    tools = list(BASE_READ_TOOLS) + list(WRITE_TOOLS)
+    if include_state_tools:
+      tools += list(STATE_TOOLS)
+    if self.mcp_map:
+      if self.mcp_use_catalog:
+        tools += list(MCP_CATALOG_TOOLS)
+      else:
+        tools += list(self.mcp_direct_functions)
+    return tools
+
+  def verifier_tools(self) -> list[dict[str, Any]]:
+    """Strictly read-only tools for the Fresh Blind Verifier."""
+    tools = list(BASE_READ_TOOLS)
+    if self.mcp_map:
+      if self.mcp_use_catalog:
+        tools += list(MCP_CATALOG_TOOLS)
+      else:
+        tools += [
+            fn
+            for fn in self.mcp_direct_functions
+            if not self.state.actions.is_mutating_tool(fn["function"]["name"])
+        ]
+    return tools
+
+  async def run_preflight(self) -> str:
+    """Runs bounded container preflight inventory with zero LLM cost."""
+    if not self.config.preflight_probe:
+      return ""
+    try:
+      cmd = audit.build_preflight_command(self.session.workdir)
+      res = await self.session.exec(cmd, timeout_sec=20)
+      if res.get("exit_code") != 0:
+        return ""
+      data = json.loads((res.get("output") or "").strip().splitlines()[-1])
+      pkgs = ", ".join(sorted((data.get("packages") or {}).keys())) or "(none)"
+      cli = ", ".join(sorted((data.get("cli_tools") or {}).keys())) or "(none)"
+      entries = data.get("entries") or []
+      entries_str = "\n".join(f"  {e}" for e in entries[:60]) or "  (empty)"
+      summary = (
+          f"Container Preflight Inventory (Python {data.get('python', '?')},"
+          f" free_disk={data.get('free_disk_mb', '?')} MB):\n"
+          f"- Installed Python libs: {pkgs}\n"
+          f"- CLI tools: {cli}\n"
+          f"- Initial files under {self.session.workdir}"
+          f" (and /filesystem if present):\n{entries_str}"
+      )
+      self.state.preflight_summary = summary[:4500]
+      return self.state.preflight_summary
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+      await self.session.log(f"preflight skipped: {exc}")
+      return ""
+
+  async def run_audit(
+      self, paths: list[str] | None = None
+  ) -> tuple[dict[str, Any], str]:
+    """Executes deterministic reopened-deliverable audit inside the task container."""
+    raw_paths = paths or self.state.candidate_deliverable_paths()
+    resolved = [self.resolve_path(p) for p in raw_paths if p]
+    if not resolved:
+      empty = {
+          "ok": True,
+          "hard_defects": [],
+          "warnings": [],
+          "files": {},
+          "cross_doc_issues": [],
+      }
+      self.state.last_audit = empty
+      return empty, "Deterministic Export Audit: no candidate deliverable paths recorded yet."
+    active = [
+        {"key": f.key, "value": f.value, "unit": f.unit, "revision": f.revision}
+        for f in self.state.facts.active_facts()
+    ]
+    cmd = audit.build_audit_command(
+        resolved,
+        active_facts=active,
+        superseded=self.state.facts.superseded_entries(),
+    )
+    res = await self.session.exec(cmd, timeout_sec=60)
+    parsed = audit.parse_audit_output(res.get("output") or "")
+    self.state.last_audit = parsed
+    return parsed, audit.format_audit_summary(parsed)
+
+  async def take_snapshot(
+      self, label: str, paths: list[str] | None = None
+  ) -> str:
+    raw_paths = paths or self.state.candidate_deliverable_paths()
+    resolved = [self.resolve_path(p) for p in raw_paths if p]
+    if not resolved:
+      return "snapshot skipped: no deliverable paths to snapshot"
+    report, summary = await self.run_audit(resolved)
+    snap_id = f"snap_{len(self.state.snapshots) + 1:02d}"
+    cmd = audit.build_snapshot_command(
+        self.state.scratch_dir, snap_id, resolved
+    )
+    res = await self.session.exec(cmd, timeout_sec=30)
+    if res.get("exit_code") != 0:
+      return f"error: snapshot failed: {res.get('output', '')[:400]}"
+    rec = self.state.register_snapshot(
+        snapshot_id=snap_id,
+        label=label,
+        paths=resolved,
+        audit_passed=bool(report.get("ok")),
+        hard_defect_count=len(report.get("hard_defects") or []),
+        warning_count=len(report.get("warnings") or []),
+    )
+    return (
+        f"Saved snapshot {rec.snapshot_id} ({label}): {len(resolved)} path(s),"
+        f" audit_ok={rec.audit_passed}, hard_defects={rec.hard_defect_count}.\n"
+        + summary
+    )
+
+  async def rollback_snapshot(self, snapshot_id: str | None = None) -> str:
+    target = snapshot_id or (
+        self.state.best_snapshot.snapshot_id if self.state.best_snapshot else ""
+    )
+    if not target:
+      return "error: no snapshot available to roll back to"
+    cmd = audit.build_rollback_command(self.state.scratch_dir, target)
+    res = await self.session.exec(cmd, timeout_sec=30)
+    if res.get("exit_code") != 0:
+      return f"error: rollback failed: {res.get('output', '')[:400]}"
+    return f"Rolled back deliverables atomically to snapshot {target}: {res.get('output', '').strip()}"
+
+  async def cleanup_scratch(self) -> None:
+    try:
+      await self.session.exec(
+          audit.build_cleanup_command(self.state.scratch_dir), timeout_sec=15
+      )
+    except Exception:  # pylint: disable=broad-exception-caught
+      pass
+
+  def find_mcp(self, query: str) -> str:
+    words = [w for w in re.split(r"[^a-z0-9]+", query.lower()) if w]
+
+    def score(item: tuple[str, tuple[MCPServerWrapper, dict[str, Any]]]) -> int:
+      name, (_, t) = item
+      text = f"{name} {t.get('description') or ''}".lower()
+      return (
+          (query == name) * 100
+          + sum(w in name.lower() for w in words) * 3
+          + sum(w in text for w in words)
+      )
+
+    best = [
+        item
+        for item in sorted(self.mcp_map.items(), key=score, reverse=True)[:8]
+        if score(item) > 0
+    ]
+    if not best:
+      return f"no MCP tool matches {query!r}"
+    found = [
+        f"{name}: {(t.get('description') or '')[:400]}\nparameters:"
+        f" {json.dumps(t.get('inputSchema') or {})}"
+        for name, (_, t) in best
+    ]
+    while len(found) > 1 and len("\n\n".join(found)) > self.config.tool_result_chars:
+      found.pop()
+    return "\n\n".join(found)
+
+  async def execute(
+      self, name: str, args: dict[str, Any], *, read_only: bool = False
+  ) -> str:
+    """Dispatches a tool call, enforcing read-only mode, idempotency, and loop guard."""
+    await self.session.log(
+        f"{'[verify] ' if read_only else ''}{name} {json.dumps(args)[:350]}"
+    )
+    failed = False
+    try:
+      out = await self._dispatch(name, args, read_only=read_only)
+      if out.startswith("error:") or (
+          out.startswith("exit code ") and not out.startswith("exit code 0")
+      ):
+        failed = True
+    except taskbridge.TaskError as exc:
+      failed = True
+      out = f"error: {exc}"
+    except (
+        AttributeError,
+        KeyError,
+        TypeError,
+        ValueError,
+        RuntimeError,
+    ) as exc:
+      failed = True
+      out = f"error: {type(exc).__name__}: {exc}"
+
+    clipped = clip_text(out, self.config.tool_result_chars)
+    loop_hint = self.state.loop_detector.observe(name, args, failed=failed)
+    if loop_hint:
+      clipped = f"{clipped}\n\n{loop_hint}"
+    return clipped
+
+  async def _dispatch(
+      self, name: str, args: dict[str, Any], *, read_only: bool
+  ) -> str:
+    if name == "mcp_find":
+      return self.find_mcp(str(args.get("query", "")))
+
+    if name == "mcp_call":
+      target_name = str(args.get("tool", ""))
+      target_args = args.get("arguments") or {}
+      if isinstance(target_args, str):
+        target_args = json.loads(target_args)
+      if not isinstance(target_args, dict):
+        return "error: mcp_call arguments must be a JSON object"
+      return await self._call_mcp(target_name, target_args, read_only=read_only)
+
+    if name in self.mcp_map:
+      return await self._call_mcp(name, args, read_only=read_only)
+
+    if name == "bash":
+      return await self._bash(
+          str(args["command"]), int(args.get("timeout_sec") or 120)
+      )
+    if name == "read_file":
+      return await self._read_file(str(args["path"]))
+    if name == "audit_deliverables":
+      paths = args.get("paths")
+      _, summary = await self.run_audit(paths if isinstance(paths, list) else None)
+      return summary
+
+    if read_only:
+      return f"error: tool `{name}` is disabled in read-only verification mode"
+
+    if name == "write_file":
+      return await self._write_file(
+          str(args["path"]), str(args["content"]), bool(args.get("append", False))
+      )
+    if name == "edit_file":
+      return await self._edit_file(
+          str(args["path"]),
+          str(args["old_text"]),
+          str(args["new_text"]),
+          bool(args.get("replace_all", False)),
+      )
+    if name == "record_requirement":
+      rec = self.state.checklist.upsert(**args)
+      return f"Recorded requirement {rec.req_id} ({rec.status})"
+    if name == "record_fact":
+      rec, invalidated = self.state.facts.record(**args)
+      msg = f"Recorded fact {rec.fact_id}: {rec.key} = {rec.value} {rec.unit}".strip()
+      if invalidated:
+        msg += f" | INVALIDATED dependent facts: {', '.join(invalidated)}"
+      return msg
+    if name == "invalidate_fact":
+      affected = self.state.facts.invalidate(
+          str(args["fact_id"]), str(args.get("reason") or "")
+      )
+      return f"Invalidated facts: {', '.join(affected) or '(none)'}"
+    if name == "snapshot_deliverables":
+      return await self.take_snapshot(
+          str(args.get("label") or "checkpoint"),
+          args.get("paths") if isinstance(args.get("paths"), list) else None,
+      )
+    if name == "rollback_deliverables":
+      return await self.rollback_snapshot(args.get("snapshot_id"))
+    return f"error: unknown tool `{name}`"
+
+  async def _call_mcp(
+      self, name: str, args: dict[str, Any], *, read_only: bool
+  ) -> str:
+    if name not in self.mcp_map:
+      return f"error: unknown MCP tool {name!r}; use mcp_find"
+    if read_only and self.state.actions.is_mutating_tool(name):
+      return (
+          f"error: MCP tool `{name}` appears state-mutating and is blocked in"
+          " read-only verifier mode"
+      )
+    dup = self.state.actions.check_duplicate(name, args)
+    if dup is not None:
+      return (
+          f"[IDEMPOTENCY GUARD] Identical state-mutating MCP call `{name}`"
+          f" (sig={dup['signature']}) already succeeded earlier with result:"
+          f" {dup['result_preview']}. Skipped to avoid duplicate side effects."
+      )
+    server, t = self.mcp_map[name]
+    out = await server.call(t["name"], args)
+    if not out.startswith("error:"):
+      self.state.actions.record_success(name, args, out)
+    return out
+
+  async def _bash(self, command: str, timeout_sec: int = 120) -> str:
+    cap = int(self.session.limits.get("exec_timeout_sec") or 600)
+    left = self.session.time_left()
+    if left is not None:
+      cap = min(cap, max(1, int(left - self.finish_margin_sec)))
+    res = await self.session.exec(
+        command, taskbridge.positive_int(timeout_sec, 120, cap)
+    )
+    note = " (timed out)" if res.get("timed_out") else ""
+    return (
+        f"exit code {res['exit_code']}{note}\n"
+        f"{res['output'] or '(no output)'}"
+    )
+
+  async def _read_file(self, path: str) -> str:
+    resolved = self.resolve_path(path)
+    data = await self.session.read_file(resolved)
+    if b"\0" in data[:8192]:
+      return (
+          f"{resolved} is a binary file ({len(data)} bytes); inspect with bash"
+          " (python3, openpyxl, pypdf, unzip -l, ...)"
+      )
+    return data.decode("utf-8", "replace") or "(empty file)"
+
+  async def _atomic_write_text(self, resolved: str, content: str) -> int:
+    """Writes text atomically via same-directory temp file + POSIX mv."""
+    parent = posixpath.dirname(resolved) or "/"
+    base = posixpath.basename(resolved)
+    tmp_path = posixpath.join(
+        parent, f".ple_tmp_{secrets.token_hex(6)}_{base}"
+    )
+    try:
+      size = await self.session.write_file(tmp_path, content, append=False)
+      res = await self.session.exec(
+          f"mv -f {shlex.quote(tmp_path)} {shlex.quote(resolved)}",
+          timeout_sec=30,
+      )
+      if res.get("exit_code") != 0:
+        await self.session.exec(f"rm -f {shlex.quote(tmp_path)}", timeout_sec=10)
+        size = await self.session.write_file(resolved, content, append=False)
+      return size
+    except Exception:
+      try:
+        await self.session.exec(f"rm -f {shlex.quote(tmp_path)}", timeout_sec=10)
+      except Exception:  # pylint: disable=broad-exception-caught
+        pass
+      raise
+
+  async def _write_file(self, path: str, content: str, append: bool) -> str:
+    resolved = self.resolve_path(path)
+    if append:
+      size = await self.session.write_file(resolved, content, append=True)
+      self.state.mark_modified(resolved)
+      return f"{resolved} now holds {size} bytes"
+    size = await self._atomic_write_text(resolved, content)
+    self.state.mark_modified(resolved)
+    return f"{resolved} now holds {size} bytes"
+
+  async def _edit_file(
+      self, path: str, old_text: str, new_text: str, replace_all: bool
+  ) -> str:
+    resolved = self.resolve_path(path)
+    text = (await self.session.read_file(resolved)).decode("utf-8")
+    count = text.count(old_text) if old_text else 0
+    if count == 0:
+      return f"error: old_text not found in {resolved}"
+    if count > 1 and not replace_all:
+      return (
+          f"error: old_text occurs {count} times in {resolved}; add context or"
+          " set replace_all=true"
+      )
+    updated = text.replace(old_text, new_text, -1 if replace_all else 1)
+    await self._atomic_write_text(resolved, updated)
+    self.state.mark_modified(resolved)
+    return f"replaced {count if replace_all else 1} occurrence(s) in {resolved}"

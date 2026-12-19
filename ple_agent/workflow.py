@@ -1,0 +1,657 @@
+"""Core agent loop and Value-of-Information (VoI) verification/repair workflow.
+
+Supports three matched experimental modes controlled via `HARNESS_MODE`:
+- `single`: Single strong solver with streaming, compaction, and deterministic export audit.
+- `simple_review`: Solver followed by one fresh blind review of reopened deliverables + bounded repair.
+- `fact_verify`: Full Path A/B Fact Ledger + zero-turn preflight + deterministic export audit +
+  Fresh Blind Verifier (blind spec first) + VoI-gated targeted repair with automatic rollback.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+import re
+from typing import Any
+
+import taskbridge
+
+from ple_agent import prompts
+from ple_agent.client import (
+    CutOff,
+    ModelClient,
+    OutOfTime,
+    parse_tool_arguments,
+    visible_text,
+)
+from ple_agent.config import Config
+from ple_agent.state import WorkspaceState
+from ple_agent.tools import ToolExecutor
+
+SEVERITY_TAGS = (
+    "HARD_GATE_FAIL",
+    "EXPORT_DEFECT",
+    "REVISION_CONFLICT",
+    "AMBIGUITY_FLIP",
+    "OPTIMIZATION_GAP",
+    "MINOR",
+)
+HIGH_SEVERITY = frozenset({
+    "HARD_GATE_FAIL",
+    "EXPORT_DEFECT",
+    "REVISION_CONFLICT",
+    "AMBIGUITY_FLIP",
+})
+SEVERITY_RE = re.compile(
+    r"\[(" + "|".join(SEVERITY_TAGS) + r")\]", re.IGNORECASE
+)
+
+
+@dataclasses.dataclass(frozen=True)
+class VerifierAssessment:
+  """Parsed structured outcome from the Fresh Blind Verifier."""
+
+  passed: bool
+  counts: dict[str, int]
+  raw: str
+
+  @property
+  def high_count(self) -> int:
+    return sum(self.counts.get(k, 0) for k in HIGH_SEVERITY)
+
+  @property
+  def optimization_count(self) -> int:
+    return self.counts.get("OPTIMIZATION_GAP", 0)
+
+  @property
+  def minor_count(self) -> int:
+    return self.counts.get("MINOR", 0)
+
+
+def parse_verifier_verdict(text: str) -> VerifierAssessment:
+  """Parses verifier text into structured severity counts and pass/fail state."""
+  cleaned = (text or "").strip()
+  norm = cleaned.strip("*_`.\r\n\t ").upper()
+  if norm in ("", "PASS"):
+    return VerifierAssessment(passed=True, counts={}, raw=cleaned)
+  counts: dict[str, int] = {}
+  for m in SEVERITY_RE.finditer(cleaned):
+    tag = m.group(1).upper()
+    counts[tag] = counts.get(tag, 0) + 1
+  # If verifier wrote non-PASS prose without explicit severity tags, treat as a
+  # single HARD_GATE_FAIL so unformatted real defects are never silently ignored.
+  if not counts and not norm.startswith("PASS"):
+    counts["HARD_GATE_FAIL"] = 1
+  return VerifierAssessment(
+      passed=(sum(counts.values()) == 0), counts=counts, raw=cleaned
+  )
+
+
+def should_trigger_repair(
+    assessment: VerifierAssessment,
+    audit_report: dict[str, Any] | None,
+    time_left_sec: float | None,
+    total_budget_sec: float | None,
+    finish_margin_sec: float,
+    round_index: int,
+    max_rounds: int,
+) -> tuple[bool, str]:
+  """Transparent Value-of-Information (VoI) decision rule for triggering repair.
+
+  Prioritizes high-consequence hard-gate, export, revision, and decision-flipping
+  defects (which cap PLE item scores at 0.4 via G=0). Avoids spending tokens or
+  risking regression on minor-only cosmetic feedback.
+  """
+  if round_index >= max_rounds:
+    return False, "max repair rounds reached"
+  min_repair_window = max(120.0, finish_margin_sec + 90.0)
+  if time_left_sec is not None and time_left_sec < min_repair_window:
+    return False, f"insufficient time left ({time_left_sec:.0f}s < {min_repair_window:.0f}s)"
+
+  hard_export_defects = len((audit_report or {}).get("hard_defects") or [])
+  if hard_export_defects > 0:
+    return True, f"deterministic export audit found {hard_export_defects} hard defect(s)"
+  if assessment.passed:
+    return False, "verifier passed all checks"
+  if assessment.high_count > 0:
+    return True, f"verifier found {assessment.high_count} high-consequence defect(s)"
+  if assessment.optimization_count > 0:
+    # Optimize only when >= 25% of budget remains (or untimed).
+    if total_budget_sec is None or time_left_sec is None:
+      return True, "optimization opportunity with untimed budget"
+    if time_left_sec >= 0.25 * total_budget_sec:
+      return True, "optimization opportunity with >=25% budget remaining"
+    return False, "skipping optimization-only edit to protect valid deliverable and budget"
+  if assessment.minor_count > 0:
+    return False, "only minor findings; stopping to preserve passing hard gates"
+  return False, "no actionable defects"
+
+
+class WorkflowRunner:
+  """Runs the complete task lifecycle with monotonic deadline guards and rollback safety."""
+
+  def __init__(
+      self,
+      session: taskbridge.Session,
+      config: Config,
+      client: ModelClient | None = None,
+  ) -> None:
+    self.session = session
+    self.config = config
+    self.total_budget = session.time_left()
+    self.finish_margin = (
+        float(config.finish_margin_sec)
+        if self.total_budget is None
+        else min(float(config.finish_margin_sec), max(self.total_budget, 0.0) / 4.0)
+    )
+    self.state = WorkspaceState(
+        session_id=str(session.task.get("session") or "task"),
+        repeat_limit=config.loop_repeat_limit,
+    )
+    self.client = client or ModelClient(session, config)
+    self.owns_client = client is None
+    self.tools = ToolExecutor(
+        session, config, self.state, finish_margin_sec=self.finish_margin
+    )
+
+  async def run(self) -> str:
+    try:
+      return await self._run_impl()
+    finally:
+      if not self.session.cancelled.is_set():
+        await self.tools.cleanup_scratch()
+      if self.owns_client:
+        await self.client.aclose()
+
+  async def _run_impl(self) -> str:
+    mcp_section = await self.tools.connect_mcp()
+    preflight = await self.tools.run_preflight()
+    minutes = (
+        int(self.total_budget // 60)
+        if self.total_budget is not None
+        else "unlimited"
+    )
+    use_structured = self.config.mode == "fact_verify"
+    system_tmpl = (
+        prompts.FACT_VERIFY_SOLVER_SYSTEM
+        if use_structured
+        else prompts.SINGLE_SOLVER_SYSTEM
+    )
+    user_content = self.session.instruction
+    if preflight:
+      user_content = f"{user_content}\n\n---\n{preflight}"
+
+    work_messages: list[dict[str, Any]] = [
+        {
+            "role": "system",
+            "content": system_tmpl.format(
+                workdir=self.session.workdir,
+                mcp=mcp_section,
+                minutes=minutes,
+            ),
+        },
+        {"role": "user", "content": user_content},
+    ]
+
+    # Determine whether verification phase should be reserved on the clock.
+    verify_enabled = self.config.mode in ("simple_review", "fact_verify") and (
+        self.total_budget is None
+        or self.total_budget >= self.config.verify_min_budget_sec
+    )
+    solver_reserve = (
+        self.finish_margin
+        if not verify_enabled or self.total_budget is None
+        else max(
+            self.finish_margin,
+            min(self.total_budget * self.config.verify_reserve_share, 2400.0),
+        )
+    )
+
+    solver_tools = self.tools.solver_tools(include_state_tools=use_structured)
+    summary = await self._run_loop(
+        work_messages,
+        solver_tools,
+        reserve_sec=solver_reserve,
+        role="solver",
+        read_only=False,
+        update_final=True,
+    )
+
+    # Always run zero-token deterministic audit if deliverables exist.
+    audit_report, audit_summary = await self.tools.run_audit()
+    await self.session.log(f"post-solve audit: ok={audit_report.get('ok')}")
+
+    # Even in `single` mode, if deterministic audit catches a fatal export defect
+    # (e.g., stale XLSX cache, corrupt ZIP, missing deliverable) and time allows,
+    # feed that concrete export error back for 1 clean fix.
+    if (
+        not verify_enabled
+        and not audit_report.get("ok")
+        and self.config.max_repair_rounds > 0
+        and self._has_time_for(self.finish_margin + 60.0)
+    ):
+      work_messages.append({
+          "role": "user",
+          "content": (
+              "Deterministic export audit of your files on disk failed:\n"
+              f"{audit_summary}\n\nFix these export defects, verify on disk,"
+              " and reply with your updated factual summary."
+          ),
+      })
+      summary = (
+          await self._run_loop(
+              work_messages,
+              solver_tools,
+              reserve_sec=self.finish_margin,
+              role="repair",
+              read_only=False,
+              update_final=True,
+          )
+          or summary
+      )
+      audit_report, audit_summary = await self.tools.run_audit()
+
+    if verify_enabled and self.config.max_repair_rounds > 0:
+      summary = await self._verify_and_repair(
+          work_messages, solver_tools, summary, audit_report, audit_summary
+      )
+
+    final_audit, _ = await self.tools.run_audit()
+    return self._apply_factual_delivery_guard(
+        summary or self.session.final_message, final_audit
+    )
+
+  def _has_time_for(self, needed_sec: float) -> bool:
+    left = self.session.time_left()
+    return left is None or left >= needed_sec
+
+  async def _verify_and_repair(
+      self,
+      work_messages: list[dict[str, Any]],
+      solver_tools: list[dict[str, Any]],
+      summary: str,
+      audit_report: dict[str, Any],
+      audit_summary: str,
+  ) -> str:
+    """Runs Fresh Blind Verifier + VoI-gated targeted repair with rollback guard."""
+    # Snapshot baseline solver deliverables before any verification/repair edits.
+    if self.state.candidate_deliverable_paths():
+      await self.tools.take_snapshot("pre_verify_baseline")
+
+    # Step 1 (optional blind spec): extract hard gates BEFORE seeing solver output.
+    blind_spec = ""
+    verifier_tools = self.tools.verifier_tools()
+    if (
+        self.config.mode == "fact_verify"
+        and self.config.blind_spec_first
+        and self._has_time_for(self.finish_margin + 180.0)
+    ):
+      spec_reserve = (
+          self.finish_margin
+          if self.total_budget is None
+          else max(self.finish_margin, min(self.total_budget * 0.14, 1500.0))
+      )
+      spec_messages = [
+          {
+              "role": "system",
+              "content": prompts.BLIND_SPEC_SYSTEM.format(
+                  workdir=self.session.workdir
+              ),
+          },
+          {
+              "role": "user",
+              "content": (
+                  "Independently extract the hard gates, exact deliverable"
+                  " paths, revision constraints, and executable verification"
+                  f" checks for this task:\n\n{self.session.instruction}"
+                  + (
+                      f"\n\n---\n{self.state.preflight_summary}"
+                      if self.state.preflight_summary
+                      else ""
+                  )
+              ),
+          },
+      ]
+      blind_spec = await self._run_loop(
+          spec_messages,
+          verifier_tools,
+          reserve_sec=spec_reserve,
+          role="blind_spec",
+          read_only=True,
+          update_final=False,
+      )
+      await self.session.log(f"blind spec extracted ({len(blind_spec)} chars)")
+
+    max_rounds = (
+        1 if self.config.mode == "simple_review" else self.config.max_repair_rounds
+    )
+    for round_idx in range(max_rounds):
+      if not self._has_time_for(self.finish_margin + 150.0):
+        break
+      verify_reserve = (
+          self.finish_margin
+          if self.total_budget is None
+          else max(self.finish_margin, min(self.total_budget * 0.08, 900.0))
+      )
+      review_prompt_parts = [f"## Task Instruction\n{self.session.instruction}"]
+      if blind_spec:
+        review_prompt_parts.append(
+            f"## Independent Blind Verification Spec\n{blind_spec}"
+        )
+      review_prompt_parts.append(f"## Deterministic Export Audit\n{audit_summary}")
+      review_prompt_parts.append(
+          "## Candidate Deliverable Paths\n"
+          + (
+              "\n".join(f"- {p}" for p in self.state.candidate_deliverable_paths())
+              or "(check workdir for deliverables)"
+          )
+      )
+      review_prompt_parts.append(
+          f"## Solver Closing Summary (verify independently; do not trust)\n{summary}"
+      )
+      verify_messages = [
+          {
+              "role": "system",
+              "content": prompts.BLIND_VERIFIER_SYSTEM.format(
+                  workdir=self.session.workdir
+              ),
+          },
+          {"role": "user", "content": "\n\n".join(review_prompt_parts)},
+      ]
+      verdict_text = await self._run_loop(
+          verify_messages,
+          verifier_tools,
+          reserve_sec=verify_reserve,
+          role="verifier",
+          read_only=True,
+          update_final=False,
+      )
+      assessment = parse_verifier_verdict(verdict_text)
+      await self.session.log(
+          f"verifier round {round_idx + 1}: passed={assessment.passed}"
+          f" counts={assessment.counts}"
+      )
+
+      do_repair, reason = should_trigger_repair(
+          assessment=assessment,
+          audit_report=audit_report,
+          time_left_sec=self.session.time_left(),
+          total_budget_sec=self.total_budget,
+          finish_margin_sec=self.finish_margin,
+          round_index=round_idx,
+          max_rounds=max_rounds,
+      )
+      await self.session.log(f"VoI repair decision: {do_repair} ({reason})")
+      if not do_repair:
+        break
+
+      # Record pre-repair defect baseline so we can roll back on regression.
+      pre_hard_defects = len(audit_report.get("hard_defects") or [])
+      pre_snap = self.state.best_snapshot
+
+      repair_msg = prompts.REPAIR_PROMPT_TEMPLATE.format(
+          verdict=verdict_text or "(see deterministic export audit)",
+          audit_section=f"## Latest Deterministic Export Audit\n{audit_summary}",
+      )
+      work_messages.append({"role": "user", "content": repair_msg})
+      new_summary = await self._run_loop(
+          work_messages,
+          solver_tools,
+          reserve_sec=self.finish_margin,
+          role="repair",
+          read_only=False,
+          update_final=True,
+      )
+      post_audit, post_audit_summary = await self.tools.run_audit()
+      post_hard_defects = len(post_audit.get("hard_defects") or [])
+
+      # Automatic rollback guard: if repair regressed deterministic hard checks
+      # (e.g., corrupted a file, dropped a deliverable, introduced formula errors),
+      # restore the best previous valid snapshot atomically!
+      if pre_snap is not None and post_hard_defects > pre_hard_defects:
+        rb_msg = await self.tools.rollback_snapshot(pre_snap.snapshot_id)
+        await self.session.log(
+            f"ROLLBACK triggered: repair increased hard export defects"
+            f" ({pre_hard_defects} -> {post_hard_defects}). {rb_msg}"
+        )
+        audit_report, audit_summary = await self.tools.run_audit()
+        break
+
+      summary = new_summary or summary
+      audit_report, audit_summary = post_audit, post_audit_summary
+      if self.state.candidate_deliverable_paths():
+        await self.tools.take_snapshot(f"post_repair_{round_idx + 1}")
+
+    return summary
+
+  async def _run_loop(
+      self,
+      messages: list[dict[str, Any]],
+      tools: list[dict[str, Any]],
+      *,
+      reserve_sec: float,
+      role: str,
+      read_only: bool,
+      update_final: bool,
+  ) -> str:
+    """Runs a streaming tool-calling loop with compaction and deadline wrap-up."""
+    nudges, head = 0, ""
+    while True:
+      left = self.session.time_left()
+      if left is not None and left < reserve_sec:
+        return await self._wrap_up(
+            messages, tools, role=role, reason="Time for this phase is up.", update_final=update_final
+        )
+      try:
+        reply = await self.client.complete(
+            messages,
+            tools,
+            tool_choice="auto",
+            reserve_sec=reserve_sec,
+            role=role,
+            head=head if update_final else None,
+            compact_fn=lambda msgs, force=False: self._compact(
+                msgs, tools=tools, force=force
+            ),
+        )
+      except (OutOfTime, CutOff):
+        return await self._wrap_up(
+            messages,
+            tools,
+            role=role,
+            reason="Step time budget reached.",
+            update_final=update_final,
+        )
+
+      parsed_args = [parse_tool_arguments(call) for call in reply.calls.values()]
+      if reply.text or reply.calls:
+        messages.append(reply.message())
+      text = visible_text(head + reply.text)
+      if update_final and text:
+        self.session.final_message = text
+
+      if not reply.calls:
+        if visible_text(reply.text) and reply.finish == "length":
+          nudges, head = 0, head + reply.text
+          messages.append({
+              "role": "user",
+              "content": (
+                  f"Your reply was cut off at {self.client.max_output} tokens."
+                  " Continue where it stopped, and place long outputs in files."
+              ),
+          })
+          continue
+        if visible_text(reply.text) or nudges >= 2:
+          return text or (self.session.final_message if update_final else "")
+        nudges += 1
+        messages.append({
+            "role": "user",
+            "content": "Continue and finish with your concise answer.",
+        })
+        continue
+
+      nudges, head = 0, ""
+      for call, args in zip(reply.calls.values(), parsed_args):
+        if isinstance(args, dict):
+          result = await self.tools.execute(
+              call["name"], args, read_only=read_only
+          )
+        else:
+          result = args
+        if reply.finish == "length" and isinstance(args, str):
+          result += (
+              f" Output hit {self.client.max_output} tokens; write large files"
+              " in smaller parts."
+          )
+        messages.append(
+            {"role": "tool", "tool_call_id": call["id"], "content": result}
+        )
+
+      left = self.session.time_left()
+      if left is not None:
+        step_left = max(0, int((left - reserve_sec) // 60))
+        total_left = max(0, int(left // 60))
+        messages[-1]["content"] += (
+            f"\n[{step_left} min left in phase; {total_left} min total]"
+        )
+
+      if self.client.prompt_tokens > self.client.compact_threshold():
+        await self._compact(messages, tools=tools, force=False)
+
+  async def _wrap_up(
+      self,
+      messages: list[dict[str, Any]],
+      tools: list[dict[str, Any]],
+      *,
+      role: str,
+      reason: str,
+      update_final: bool,
+  ) -> str:
+    messages.append({
+        "role": "user",
+        "content": (
+            f"{reason} Stop calling tools and return your concise factual"
+            " answer now."
+        ),
+    })
+    left = self.session.time_left()
+    wrap_reserve = (
+        0.0
+        if left is None
+        else max(0.0, left - max(5.0, taskbridge.time_share(left, 45)))
+    )
+    try:
+      reply = await self.client.complete(
+          messages,
+          tools,
+          tool_choice="none",
+          reserve_sec=wrap_reserve,
+          role="wrap_up" if role != "verifier" else "verifier",
+          head="" if update_final else None,
+          compact_fn=lambda msgs, force=False: self._compact(
+              msgs, tools=tools, force=force
+          ),
+      )
+      text = visible_text(reply.text)
+    except Exception:  # pylint: disable=broad-exception-caught
+      text = ""
+    if update_final and text:
+      self.session.final_message = text
+    return text or (self.session.final_message if update_final else "")
+
+  async def _compact(
+      self,
+      messages: list[dict[str, Any]],
+      *,
+      tools: list[dict[str, Any]] | None = None,
+      force: bool = False,
+  ) -> bool:
+    """Compacts old tool results and turns while preserving the Fact Ledger & Checklist."""
+    unread = {id(m) for m in self.client.unread_tool_messages(messages)}
+    tool_msgs = [
+        (i, m) for i, m in enumerate(messages) if m.get("role") == "tool"
+    ]
+    cuts = 0
+    size = max(
+        self.client.estimate_tokens(messages),
+        self.client.prompt_tokens if force else 0,
+    )
+    target = tool_msgs if force else tool_msgs[: -self.config.keep_recent_results]
+    for _, m in target:
+      if force and self.client.context_window and size <= self.client.compact_threshold():
+        break
+      content = m.get("content") or ""
+      if len(content) > 600 and id(m) not in unread:
+        size -= (len(content) - 400) // 4
+        m["content"] = (
+            content[:400]
+            + "\n[... trimmed to save context; re-read if needed ...]"
+        )
+        cuts += 1
+    if cuts:
+      await self.session.log(f"compaction: trimmed {cuts} old tool outputs")
+      self.client.prompt_tokens = self.client.estimate_tokens(messages)
+      if (
+          not force
+          or not self.client.context_window
+          or self.client.prompt_tokens <= self.client.compact_threshold()
+      ):
+        return True
+
+    cut = len(messages) - 6
+    while cut > 3 and messages[cut].get("role") == "tool":
+      cut -= 1
+    if cut < 10:
+      return bool(cuts)
+
+    try:
+      notes_reply = await self.client.stream_once(
+          messages[:cut] + [{"role": "user", "content": prompts.COMPACTION_SUMMARY_PROMPT}],
+          tools=tools or [],
+          tool_choice="none",
+          reserve_sec=self.finish_margin,
+          role="wrap_up",
+      )
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+      await self.session.log(f"compaction notes failed: {str(exc)[:180]}")
+      return bool(cuts)
+
+    await self.client.record_usage(notes_reply, messages[:cut])
+    notes_text = visible_text(notes_reply.text)
+    if notes_reply.finish is None or not notes_text:
+      return bool(cuts)
+    anchor = self.state.render_compaction_anchor()
+    messages[:] = (
+        messages[:2]
+        + [{
+            "role": "user",
+            "content": (
+                "## Compacted Engineering State (earlier turns summarized)\n\n"
+                f"{notes_text}\n\n{anchor}"
+            ),
+        }]
+        + messages[cut:]
+    )
+    await self.session.log(f"compaction: replaced {cut - 2} messages with anchored notes")
+    self.client.prompt_tokens = self.client.estimate_tokens(messages)
+    return True
+
+  def _apply_factual_delivery_guard(
+      self, summary: str, audit_report: dict[str, Any]
+  ) -> str:
+    """Appends an objective on-disk verification block so missing files are never misreported."""
+    files = audit_report.get("files") or {}
+    if not files:
+      return summary or "Task completed."
+    missing = [p for p, info in files.items() if not info.get("exists")]
+    verified = [p for p, info in files.items() if info.get("exists")]
+    if not missing:
+      return summary or f"Verified deliverables on disk: {', '.join(verified)}."
+    lines = [
+        summary.strip(),
+        "",
+        "### Factual Deliverable Status (Verified On Disk)",
+        f"- Verified present: {', '.join(verified) if verified else '(none)'}",
+        f"- NOT present on disk (do not treat as delivered): {', '.join(missing)}",
+    ]
+    return "\n".join(lines).strip()
