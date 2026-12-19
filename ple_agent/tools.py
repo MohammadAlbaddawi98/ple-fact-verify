@@ -203,8 +203,9 @@ EXPERT_CHECK_TOOL = tool_spec(
     "Run a deterministic zero-LLM-token, read-only discipline engineering "
     "verification check (units_convert, mechanical_hydronics, "
     "electrical_feeder, structural_equilibrium, civil_datum_geotech, "
-    "cad_clearance_continuity). Checks exact & rounded limits and flags <5% "
-    "borderline margins.",
+    "cad_clearance_continuity, cost_lcc_reconcile, hvac_fire_cfd, "
+    "hydraulics_shoring, load_combinations). Checks exact & rounded limits "
+    "and flags <5% borderline margins.",
     ["check_type", "params"],
     check_type={
         "type": "string",
@@ -514,6 +515,20 @@ class ToolExecutor:
         }
         for f in self.state.facts.stale_facts()
     ]
+    competing_warnings = [
+        {
+            "path": "(fact_ledger)",
+            "code": "UNRESOLVED_COMPETING_READING",
+            "message": (
+                f"Active fact '{f.fact_id}' ({f.key} = {f.value} {f.unit}".strip()
+                + f", conf={f.confidence}) has {len(f.competing_readings)}"
+                f" competing reading(s): {f.competing_readings[:3]}. Verify"
+                " whether competing readings flip any decision."
+            ),
+        }
+        for f in self.state.facts.active_facts()
+        if f.competing_readings and f.confidence in ("tentative", "unknown")
+    ]
     if not resolved:
       hard_defects = [
           {
@@ -531,13 +546,13 @@ class ToolExecutor:
       empty = {
           "ok": not hard_defects,
           "hard_defects": hard_defects,
-          "warnings": [],
+          "warnings": competing_warnings,
           "files": {},
           "cross_doc_issues": [],
           "fact_coverage": {},
       }
       self.state.last_audit = empty
-      if hard_defects:
+      if hard_defects or competing_warnings:
         return empty, audit.format_audit_summary(empty)
       return empty, "Deterministic Export Audit: no candidate deliverable paths recorded yet."
     active = [
@@ -552,6 +567,8 @@ class ToolExecutor:
     )
     res = await self.session.exec(cmd, timeout_sec=60)
     parsed = audit.parse_audit_output(res.get("output") or "")
+    if competing_warnings:
+      parsed.setdefault("warnings", []).extend(competing_warnings)
     self.state.last_audit = parsed
     return parsed, audit.format_audit_summary(parsed)
 

@@ -297,7 +297,16 @@ def is_specific_superseded_value(val):
     return True
 
 def audit_xlsx(path, label):
-    info = {"sheets": [], "formula_cells": 0, "stale_formula_caches": 0, "blank_if_formulas": 0, "error_cells": []}
+    info = {
+        "sheets": [],
+        "formula_cells": 0,
+        "stale_formula_caches": 0,
+        "blank_if_formulas": 0,
+        "error_cells": [],
+        "external_link_cells": [],
+        "hidden_rows": 0,
+        "hidden_cols": 0,
+    }
     try:
         import openpyxl
     except ImportError:
@@ -349,6 +358,8 @@ def audit_xlsx(path, label):
                         formula_text = vf.text
                     if formula_text is not None:
                         info["formula_cells"] += 1
+                        if re.search(r"\[\d+\]|file:///|https?://", formula_text, re.I):
+                            info["external_link_cells"].append(f"{coord}={formula_text[:60]}")
                         if vv is None:
                             if '""' in formula_text:
                                 info["blank_if_formulas"] += 1
@@ -421,6 +432,33 @@ def audit_xlsx(path, label):
             label,
             "STALE_XLSX_CACHE",
             f"{stale_total} of {info['formula_cells']} formula cells have None cached values (recalculate with LibreOffice or populate cached values).",
+        )
+    # Inspect worksheet XML inside the XLSX ZIP for hidden rows/columns so hidden data is not missed.
+    try:
+        with zipfile.ZipFile(path, "r") as zf:
+            sheet_xmls = [n for n in zf.namelist() if n.startswith("xl/worksheets/sheet") and n.endswith(".xml")]
+            for sname in sheet_xmls:
+                root = ET.fromstring(zf.read(sname))
+                for el in root.iter():
+                    tag_local = el.tag.rsplit("}", 1)[-1]
+                    if el.attrib.get("hidden") in ("1", "true"):
+                        if tag_local == "row":
+                            info["hidden_rows"] += 1
+                        elif tag_local == "col":
+                            info["hidden_cols"] += 1
+    except Exception:
+        pass
+    if info["hidden_rows"] > 0 or info["hidden_cols"] > 0:
+        add_warning(
+            label,
+            "XLSX_HIDDEN_ROWS_OR_COLS",
+            f"Workbook contains {info['hidden_rows']} hidden row(s) and {info['hidden_cols']} hidden column range(s); inspect hidden data before finalizing.",
+        )
+    if info["external_link_cells"]:
+        add_defect(
+            label,
+            "XLSX_EXTERNAL_LINK",
+            f"External workbook reference(s) in formula(s): {info['external_link_cells'][:8]}",
         )
     if info["error_cells"]:
         add_defect(label, "XLSX_FORMULA_ERROR", f"Spreadsheet error values: {info['error_cells'][:8]}")
@@ -639,6 +677,14 @@ def audit_ifc(path, label):
             info["entities"] = sum(1 for _ in model)
         if info["entities"] == 0:
             add_defect(label, "EMPTY_IFC", "IFC file contains 0 entities")
+        elif hasattr(model, "by_type"):
+            try:
+                if not model.by_type("IfcUnitAssignment"):
+                    add_warning(label, "IFC_MISSING_UNITS", "IFC model has no IfcUnitAssignment entity")
+                if not model.by_type("IfcProject"):
+                    add_warning(label, "IFC_MISSING_PROJECT", "IFC model has no IfcProject entity")
+            except Exception:
+                pass
     except ImportError:
         info["note"] = "ifcopenshell not installed; STEP header and footer verified"
     except Exception as exc:
@@ -655,6 +701,44 @@ def audit_dxf(path, label):
         info["entities"] = len(msp)
         if info["entities"] == 0:
             add_defect(label, "EMPTY_DXF", "DXF modelspace contains 0 entities")
+        else:
+            if hasattr(doc, "header"):
+                try:
+                    if doc.header.get("$INSUNITS", None) == 0:
+                        add_warning(label, "DXF_UNITLESS", "DXF header $INSUNITS is 0 (unitless)")
+                except Exception:
+                    pass
+            try:
+                bad_coords = []
+                for idx_e, ent in enumerate(msp):
+                    if idx_e >= 5000:
+                        break
+                    dxf_attr = getattr(ent, "dxf", None)
+                    if dxf_attr is None:
+                        continue
+                    for pt_name in ("start", "end", "center", "insert"):
+                        pt_val = getattr(dxf_attr, pt_name, None)
+                        if pt_val is None or not isinstance(pt_val, (tuple, list)):
+                            if pt_val is not None and hasattr(pt_val, "__iter__") and not isinstance(pt_val, (str, bytes)):
+                                pass
+                            else:
+                                continue
+                        try:
+                            for coord in pt_val:
+                                fv = float(coord)
+                                if not math.isfinite(fv):
+                                    bad_coords.append(f"entity#{idx_e}.{pt_name}={fv}")
+                                    break
+                        except (TypeError, ValueError):
+                            continue
+                        if len(bad_coords) >= 8:
+                            break
+                    if len(bad_coords) >= 8:
+                        break
+                if bad_coords:
+                    add_defect(label, "DXF_NONFINITE_COORD", f"DXF contains non-finite coordinate(s): {bad_coords[:8]}")
+            except Exception:
+                pass
     except ImportError:
         with open(path, "rb") as fh:
             head = fh.read(4096).decode("utf-8", errors="replace")

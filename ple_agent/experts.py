@@ -90,66 +90,55 @@ _EXPERT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 
 _SOLVER_TIPS: dict[str, str] = {
     "mechanical": (
-        "- Mechanical: verify mass/energy balances, explicit SI/IP units, "
-        "velocity/head/envelope limits, and LCC assumptions with "
-        "`engineering_check(mechanical_hydronics|units_convert)`."
+        "- Mech: check balances, units, velocity/head/NPSH, LES D*/dx, and LCC "
+        "via `engineering_check(mechanical_hydronics|hvac_fire_cfd|cost_lcc_reconcile|units_convert)`."
     ),
     "electrical": (
-        "- Electrical: check 3-phase sqrt(3) vs 1-phase conventions, "
-        "continuous 1.25x & derating factors, voltage drop %, and independent "
-        "schedule sums via `engineering_check(electrical_feeder)`."
+        "- Elec: check sqrt(3), 1.25x, derating, VD%, unbalance, AIC, PV 120%, "
+        "and BOM via `engineering_check(electrical_feeder|cost_lcc_reconcile)`."
     ),
     "structural": (
-        "- Structural: verify static equilibrium (sum F=0, sum M=0), load "
-        "paths, unit shear V/L, and DCR <= 1.0 (exact and rounded) via "
-        "`engineering_check(structural_equilibrium)`."
+        "- Struct: check sum F/M=0, V/L, chord, L/d, ASCE 7 combos, and DCR via "
+        "`engineering_check(structural_equilibrium|load_combinations)`."
     ),
     "civil": (
-        "- Civil/Geotech: verify datum offset signs (NAVD88 vs local), relative "
-        "depths, groundwater clearance, bearing FS, settlement, and compaction "
-        "via `engineering_check(civil_datum_geotech)`."
+        "- Civil: check datum signs, GW, bearing FS, settlement, weir, Manning, "
+        "shoring & est. via `engineering_check(civil_datum_geotech|hydraulics_shoring|cost_lcc_reconcile)`."
     ),
     "cad_bim": (
-        "- CAD/BIM: verify 3D clearances, endpoint continuity, object types, "
-        "and transforms on reopened IFC/DXF via "
-        "`engineering_check(cad_clearance_continuity)`."
+        "- CAD/BIM: verify 3D clearances, continuity, units, and transforms on "
+        "reopened IFC/DXF via `engineering_check(cad_clearance_continuity)`."
     ),
     "review_mcp": (
-        "- Review/MCP: build evidence chronology, check governing revision "
-        "authority (issued/addendum vs draft), identify decision-flipping "
-        "facts, and verify requested MCP state changes without duplicates."
+        "- Review/MCP: verify chronology, revision authority (issued vs draft), "
+        "decision-flipping facts, and MCP state without duplicates."
     ),
 }
 
 _VERIFIER_TIPS: dict[str, str] = {
     "mechanical": (
-        "- Mechanical: independently recompute Q = m_dot*cp*dT, volumetric "
-        "flow, velocity limits, and margins <5% post-rounding via "
-        "`engineering_check(mechanical_hydronics|units_convert)`."
+        "- Mech: recompute Q=m*cp*dT, velocity, NPSH, LES D*/dx, LCC, and <5% "
+        "margins via `engineering_check(mechanical_hydronics|hvac_fire_cfd|cost_lcc_reconcile)`."
     ),
     "electrical": (
-        "- Electrical: independently verify sqrt(3) 3-phase current, derated "
-        "ampacity, VD%, and schedule sums (check <5% margins) via "
-        "`engineering_check(electrical_feeder)`."
+        "- Elec: verify sqrt(3), ampacity, VD%, unbalance, AIC, PV 120%, sums "
+        "& BOM via `engineering_check(electrical_feeder|cost_lcc_reconcile)`."
     ),
     "structural": (
-        "- Structural: verify sum F=0, sum M=0, diaphragm unit shear, and "
-        "exact/rounded DCR <= limit (flag <5% margins) via "
-        "`engineering_check(structural_equilibrium)`."
+        "- Struct: verify sum F/M=0, V/L, chord, deflection, ASCE 7 combos & "
+        "DCR via `engineering_check(structural_equilibrium|load_combinations)`."
     ),
     "civil": (
-        "- Civil/Geotech: check datum shift signs, relative elevation "
-        "invariance, GW clearance, FS, settlement, and compaction via "
-        "`engineering_check(civil_datum_geotech)`."
+        "- Civil: verify datum signs, GW, FS, settlement, weir, Manning, "
+        "shoring & est. via `engineering_check(civil_datum_geotech|hydraulics_shoring|cost_lcc_reconcile)`."
     ),
     "cad_bim": (
-        "- CAD/BIM: reopen serialized IFC/DXF and verify clearances, clashes, "
-        "and segment endpoint continuity via "
-        "`engineering_check(cad_clearance_continuity)`."
+        "- CAD/BIM: reopen IFC/DXF and verify clearances, clashes, units & "
+        "continuity via `engineering_check(cad_clearance_continuity)`."
     ),
     "review_mcp": (
-        "- Review/MCP: verify chronology, supersession authority, exact cited "
-        "source locators, and confirm no unheld credentials/approvals are claimed."
+        "- Review/MCP: verify chronology, supersession, source locators, and "
+        "confirm no unheld credentials/approvals are claimed."
     ),
 }
 
@@ -677,6 +666,68 @@ def _check_electrical_feeder(params: dict[str, Any]) -> dict[str, Any]:
           f"expected={exact_total:.3f}kW"
       )
 
+  # Optional 3-phase load/current unbalance check
+  unbal_vals = params.get("phase_currents_a") or params.get("phase_loads_kva")
+  if isinstance(unbal_vals, list) and len(unbal_vals) == 3:
+    nums = [_to_float(v, "phase_values[]") for v in unbal_vals]
+    if any(v <= 0 for v in nums):
+      raise ValueError("phase_currents_a/phase_loads_kva entries must be > 0")
+    mean_v = sum(nums) / 3.0
+    unbal_pct = max(abs(v - mean_v) for v in nums) / mean_v * 100.0
+    metrics["phase_unbalance_pct"] = round(unbal_pct, 4)
+    if params.get("max_unbalance_pct") is not None:
+      max_unbal = _to_float(params["max_unbalance_pct"], "max_unbalance_pct")
+      _check_upper_limit(
+          "phase_unbalance_pct",
+          unbal_pct,
+          max_unbal,
+          round_digits,
+          margins,
+          violations,
+          warnings,
+          "%",
+      )
+
+  # Optional transformer FLA & bolted short-circuit / breaker AIC check
+  if params.get("transformer_kva") is not None and params.get("transformer_z_pct") is not None:
+    xfmr_kva = _to_float(params["transformer_kva"], "transformer_kva")
+    xfmr_z_pct = _to_float(params["transformer_z_pct"], "transformer_z_pct")
+    if xfmr_kva <= 0 or xfmr_z_pct <= 0:
+      raise ValueError("transformer_kva and transformer_z_pct must be > 0")
+    i_fla = (
+        (xfmr_kva * 1000.0) / (math.sqrt(3.0) * voltage_v)
+        if phases == 3
+        else (xfmr_kva * 1000.0) / voltage_v
+    )
+    i_sc_ka = (i_fla / (xfmr_z_pct / 100.0)) / 1000.0
+    metrics["transformer_fla_a"] = round(i_fla, 4)
+    metrics["bolted_sc_ka"] = round(i_sc_ka, 4)
+    if params.get("breaker_aic_ka") is not None:
+      aic_ka = _to_float(params["breaker_aic_ka"], "breaker_aic_ka")
+      _check_upper_limit(
+          "aic", i_sc_ka, aic_ka, round_digits, margins, violations, warnings, "kA"
+      )
+
+  # Optional solar PV NEC 705.12 120% busbar rule check
+  if (
+      params.get("bus_rating_a") is not None
+      and params.get("main_breaker_a") is not None
+      and params.get("pv_inverter_a") is not None
+  ):
+    bus_a = _to_float(params["bus_rating_a"], "bus_rating_a")
+    main_a = _to_float(params["main_breaker_a"], "main_breaker_a")
+    pv_a = _to_float(params["pv_inverter_a"], "pv_inverter_a")
+    bus_factor = _to_float(params.get("bus_factor", 1.20), "bus_factor")
+    if bus_a <= 0 or main_a < 0 or pv_a < 0 or bus_factor <= 0:
+      raise ValueError("invalid NEC 705.12 busbar parameters")
+    supply_a = main_a + 1.25 * pv_a
+    allow_a = bus_factor * bus_a
+    metrics["busbar_supply_a"] = round(supply_a, 4)
+    metrics["busbar_allow_a"] = round(allow_a, 4)
+    _check_upper_limit(
+        "busbar_120pct", supply_a, allow_a, round_digits, margins, violations, warnings, "A"
+    )
+
   return _result(
       "electrical_feeder",
       metrics=metrics,
@@ -748,6 +799,49 @@ def _check_structural_equilibrium(params: dict[str, Any]) -> dict[str, Any]:
     max_dcr = _to_float(params.get("max_dcr", 1.0), "max_dcr")
     metrics["dcr"] = round(dcr, 5)
     _check_upper_limit("dcr", dcr, max_dcr, round_digits, margins, violations, warnings)
+
+  # Optional diaphragm aspect ratio & chord force check
+  if params.get("diaphragm_span_m") is not None and params.get("diaphragm_width_m") is not None:
+    span_m = _to_float(params["diaphragm_span_m"], "diaphragm_span_m")
+    width_m = _to_float(params["diaphragm_width_m"], "diaphragm_width_m")
+    if span_m <= 0 or width_m <= 0:
+      raise ValueError("diaphragm_span_m and diaphragm_width_m must be > 0")
+    aspect = span_m / width_m
+    metrics["diaphragm_aspect_ratio"] = round(aspect, 4)
+    if params.get("max_aspect_ratio") is not None:
+      max_ar = _to_float(params["max_aspect_ratio"], "max_aspect_ratio")
+      _check_upper_limit(
+          "aspect_ratio", aspect, max_ar, round_digits, margins, violations, warnings
+      )
+    if params.get("uniform_load_kn_m") is not None:
+      w_kn_m = _to_float(params["uniform_load_kn_m"], "uniform_load_kn_m")
+      moment_kn_m = w_kn_m * span_m * span_m / 8.0
+      chord_kn = moment_kn_m / width_m
+      metrics["diaphragm_moment_kn_m"] = round(moment_kn_m, 4)
+      metrics["chord_force_kn"] = round(chord_kn, 4)
+      if params.get("chord_capacity_kn") is not None:
+        chord_cap = _to_float(params["chord_capacity_kn"], "chord_capacity_kn")
+        _check_upper_limit(
+            "chord_force", chord_kn, chord_cap, round_digits, margins, violations, warnings, "kN"
+        )
+
+  # Optional deflection ratio check (e.g. L/240 or L/360)
+  if (
+      params.get("span_mm") is not None
+      and params.get("deflection_mm") is not None
+      and params.get("max_deflection_ratio") is not None
+  ):
+    span_mm = _to_float(params["span_mm"], "span_mm")
+    defl_mm = _to_float(params["deflection_mm"], "deflection_mm")
+    ratio = _to_float(params["max_deflection_ratio"], "max_deflection_ratio")
+    if span_mm <= 0 or ratio <= 0:
+      raise ValueError("span_mm and max_deflection_ratio must be > 0")
+    allow_mm = span_mm / ratio
+    metrics["allowable_deflection_mm"] = round(allow_mm, 4)
+    metrics["deflection_mm"] = round(defl_mm, 4)
+    _check_upper_limit(
+        "deflection", defl_mm, allow_mm, round_digits, margins, violations, warnings, "mm"
+    )
 
   return _result(
       "structural_equilibrium",
@@ -1005,6 +1099,497 @@ def _check_cad_clearance_continuity(params: dict[str, Any]) -> dict[str, Any]:
   )
 
 
+def _pwf(rate: float, escalation: float, years: float) -> float:
+  """Exact present-worth factor for geometrically escalating annual end-of-year cash flows."""
+  if years <= 0:
+    return 0.0
+  if abs(rate - escalation) < 1e-12:
+    return years / (1.0 + rate)
+  return (1.0 - ((1.0 + escalation) / (1.0 + rate)) ** years) / (rate - escalation)
+
+
+def _compute_single_lcc(
+    opt: dict[str, Any], default_r: float | None, default_n: float | None
+) -> float:
+  capex = _to_float(opt.get("capex"), "capex")
+  annual_om = _to_float(opt.get("annual_om", 0.0), "annual_om")
+  r = _to_float(opt.get("discount_rate", default_r), "discount_rate")
+  n = _to_float(opt.get("study_years", default_n), "study_years")
+  if r <= -1.0 or n <= 0:
+    raise ValueError("discount_rate must be > -1 and study_years > 0")
+  g_en = _to_float(opt.get("energy_escalation_rate", 0.0), "energy_escalation_rate")
+  g_om = _to_float(opt.get("om_escalation_rate", 0.0), "om_escalation_rate")
+  salvage = _to_float(opt.get("salvage_value", 0.0), "salvage_value")
+  energy_cost = 0.0
+  if opt.get("annual_energy_kwh") is not None and opt.get("energy_rate_usd_kwh") is not None:
+    energy_cost = _to_float(opt["annual_energy_kwh"], "annual_energy_kwh") * _to_float(
+        opt["energy_rate_usd_kwh"], "energy_rate_usd_kwh"
+    )
+  return (
+      capex
+      + annual_om * _pwf(r, g_om, n)
+      + energy_cost * _pwf(r, g_en, n)
+      - salvage / ((1.0 + r) ** n)
+  )
+
+
+def _check_cost_lcc_reconcile(params: dict[str, Any]) -> dict[str, Any]:
+  rel_tol = _to_float(params.get("rel_tol", 0.005), "rel_tol")
+  abs_tol = _to_float(params.get("abs_tol", 0.01), "abs_tol")
+  metrics: dict[str, Any] = {}
+  margins: dict[str, Any] = {}
+  violations: list[str] = []
+  warnings: list[str] = []
+
+  # BOM / Engineer's Estimate reconciliation
+  items = params.get("items")
+  subtotal: float | None = None
+  if isinstance(items, list) and items:
+    running = 0.0
+    for idx, it in enumerate(items):
+      if not isinstance(it, dict):
+        raise ValueError("each entry in 'items' must be a JSON object")
+      item_id = str(it.get("id") or f"item_{idx}")
+      qty = _to_float(it.get("qty"), f"{item_id}.qty")
+      unit_cost = _to_float(it.get("unit_cost"), f"{item_id}.unit_cost")
+      ext = qty * unit_cost
+      running += ext
+      if it.get("reported_ext") is not None:
+        rep_ext = _to_float(it["reported_ext"], f"{item_id}.reported_ext")
+        tol = max(abs_tol, abs(ext) * rel_tol)
+        if abs(rep_ext - ext) > tol:
+          violations.append(
+              f"LINE_EXT_MISMATCH:{item_id} reported={rep_ext:.2f} expected={ext:.2f}"
+          )
+    subtotal = running
+    metrics["computed_subtotal"] = round(subtotal, 2)
+    if params.get("reported_subtotal") is not None:
+      rep_sub = _to_float(params["reported_subtotal"], "reported_subtotal")
+      tol = max(abs_tol, abs(subtotal) * rel_tol)
+      if abs(rep_sub - subtotal) > tol:
+        violations.append(
+            f"SUBTOTAL_MISMATCH:reported={rep_sub:.2f} expected={subtotal:.2f}"
+        )
+  elif params.get("reported_subtotal") is not None:
+    subtotal = _to_float(params["reported_subtotal"], "reported_subtotal")
+    metrics["computed_subtotal"] = round(subtotal, 2)
+
+  has_grand_inputs = any(
+      params.get(k) is not None
+      for k in ("reported_grand_total", "tax_pct", "markup_pct", "contingency_pct")
+  )
+  if subtotal is not None and has_grand_inputs:
+    tax_pct = _to_float(params.get("tax_pct", 0.0), "tax_pct")
+    markup_pct = _to_float(params.get("markup_pct", 0.0), "markup_pct")
+    cont_pct = _to_float(params.get("contingency_pct", 0.0), "contingency_pct")
+    if params.get("additive_markups"):
+      grand = subtotal * (1.0 + (markup_pct + cont_pct + tax_pct) / 100.0)
+    else:
+      grand = subtotal * (1.0 + markup_pct / 100.0) * (1.0 + cont_pct / 100.0) * (1.0 + tax_pct / 100.0)
+    metrics["computed_grand_total"] = round(grand, 2)
+    if params.get("reported_grand_total") is not None:
+      rep_grand = _to_float(params["reported_grand_total"], "reported_grand_total")
+      tol = max(abs_tol, abs(grand) * rel_tol)
+      if abs(rep_grand - grand) > tol:
+        violations.append(
+            f"GRAND_TOTAL_MISMATCH:reported={rep_grand:.2f} expected={grand:.2f}"
+        )
+
+  # LCC / NPV single-option or multi-alternative check
+  default_r = params.get("discount_rate")
+  default_n = params.get("study_years")
+  alternatives = params.get("alternatives")
+  if isinstance(alternatives, list) and alternatives:
+    lcc_map: dict[str, float] = {}
+    for idx, alt in enumerate(alternatives):
+      if not isinstance(alt, dict):
+        raise ValueError("each entry in 'alternatives' must be a JSON object")
+      name = str(alt.get("name") or f"alt_{idx}")
+      lcc_val = _compute_single_lcc(alt, default_r, default_n)
+      lcc_map[name] = round(lcc_val, 2)
+      if alt.get("reported_lcc") is not None:
+        rep_lcc = _to_float(alt["reported_lcc"], f"{name}.reported_lcc")
+        tol = max(abs_tol, abs(lcc_val) * rel_tol)
+        if abs(rep_lcc - lcc_val) > tol:
+          violations.append(
+              f"LCC_MISMATCH:{name} reported={rep_lcc:.2f} expected={lcc_val:.2f}"
+          )
+    best_name = min(lcc_map, key=lambda k: lcc_map[k])
+    metrics["alternative_lccs"] = lcc_map
+    metrics["lowest_lcc_winner"] = best_name
+    if params.get("reported_winner") is not None:
+      rep_w = str(params["reported_winner"]).strip()
+      if rep_w.lower() != best_name.strip().lower():
+        violations.append(
+            f"WRONG_LCC_WINNER:reported={rep_w} expected={best_name}"
+        )
+    if len(lcc_map) >= 2:
+      sorted_vals = sorted(lcc_map.values())
+      gap_pct = ((sorted_vals[1] - sorted_vals[0]) / max(abs(sorted_vals[0]), 1e-9)) * 100.0
+      margins["lcc_winner_gap_pct"] = round(gap_pct, 3)
+      if 0.0 <= gap_pct < _BORDERLINE_MARGIN_PCT:
+        warnings.append(
+            f"BORDERLINE_MARGIN:LCC winner gap={gap_pct:.2f}% ({best_name})"
+        )
+  elif params.get("capex") is not None:
+    lcc_val = _compute_single_lcc(params, default_r, default_n)
+    metrics["computed_lcc"] = round(lcc_val, 2)
+    if params.get("reported_lcc") is not None:
+      rep_lcc = _to_float(params["reported_lcc"], "reported_lcc")
+      tol = max(abs_tol, abs(lcc_val) * rel_tol)
+      if abs(rep_lcc - lcc_val) > tol:
+        violations.append(
+            f"LCC_MISMATCH:reported={rep_lcc:.2f} expected={lcc_val:.2f}"
+        )
+
+  return _result(
+      "cost_lcc_reconcile",
+      metrics=metrics,
+      margins=margins,
+      violations=violations,
+      warnings=warnings,
+  )
+
+
+def _check_hvac_fire_cfd(params: dict[str, Any]) -> dict[str, Any]:
+  round_digits = int(params.get("round_digits", 3))
+  rel_tol = _to_float(params.get("rel_tol", 0.015), "rel_tol")
+  g = _to_float(params.get("g", 9.81), "g")
+  metrics: dict[str, Any] = {}
+  margins: dict[str, Any] = {}
+  violations: list[str] = []
+  warnings: list[str] = []
+
+  # Fire LES D*/dx & CFL check
+  if params.get("hrr_kw") is not None and params.get("cell_size_m") is not None:
+    hrr_kw = _to_float(params["hrr_kw"], "hrr_kw")
+    dx = _to_float(params["cell_size_m"], "cell_size_m")
+    if hrr_kw <= 0 or dx <= 0:
+      raise ValueError("hrr_kw and cell_size_m must be > 0")
+    rho_inf = _to_float(params.get("rho_inf", 1.204), "rho_inf")
+    cp_inf = _to_float(params.get("cp_inf", 1.005), "cp_inf")
+    t_inf = _to_float(params.get("t_inf_k", 293.15), "t_inf_k")
+    d_star = (hrr_kw / (rho_inf * cp_inf * t_inf * math.sqrt(g))) ** 0.4
+    ratio = d_star / dx
+    metrics["d_star_m"] = round(d_star, 5)
+    metrics["les_dstar_dx"] = round(ratio, 4)
+
+    if params.get("reported_d_star_m") is not None:
+      rep_d = _to_float(params["reported_d_star_m"], "reported_d_star_m")
+      if abs(rep_d - d_star) / max(d_star, 1e-9) > rel_tol:
+        violations.append(
+            f"D_STAR_MISMATCH:reported={rep_d:.4f}m expected={d_star:.4f}m"
+        )
+    if params.get("reported_ratio") is not None:
+      rep_r = _to_float(params["reported_ratio"], "reported_ratio")
+      if abs(rep_r - ratio) / max(ratio, 1e-9) > rel_tol:
+        violations.append(
+            f"LES_RATIO_MISMATCH:reported={rep_r:.3f} expected={ratio:.3f}"
+        )
+
+    min_ratio = _to_float(params.get("min_ratio", 4.0), "min_ratio")
+    max_ratio = _to_float(params.get("max_ratio", 16.0), "max_ratio")
+    _check_lower_limit("les_dstar_dx", ratio, min_ratio, round_digits, margins, violations, warnings)
+    _check_upper_limit("les_dstar_dx", ratio, max_ratio, round_digits, margins, violations, warnings)
+
+    if params.get("velocity_m_s") is not None and params.get("dt_s") is not None:
+      vel = _to_float(params["velocity_m_s"], "velocity_m_s")
+      dt_s = _to_float(params["dt_s"], "dt_s")
+      cfl = vel * dt_s / dx
+      max_cfl = _to_float(params.get("max_cfl", 1.0), "max_cfl")
+      metrics["cfl"] = round(cfl, 4)
+      _check_upper_limit("cfl", cfl, max_cfl, round_digits, margins, violations, warnings)
+
+  # Flushing & Reynolds turbulent regime check
+  if params.get("flush_velocity_m_s") is not None and params.get("pipe_id_m") is not None:
+    fv = _to_float(params["flush_velocity_m_s"], "flush_velocity_m_s")
+    d_m = _to_float(params["pipe_id_m"], "pipe_id_m")
+    nu = _to_float(params.get("kinematic_viscosity_m2_s", 1.004e-6), "kinematic_viscosity_m2_s")
+    if fv < 0 or d_m <= 0 or nu <= 0:
+      raise ValueError("invalid flushing/Reynolds parameters")
+    re_num = fv * d_m / nu
+    metrics["reynolds"] = round(re_num, 2)
+    min_re = _to_float(params.get("min_reynolds", 4000.0), "min_reynolds")
+    _check_lower_limit("reynolds", re_num, min_re, 1, margins, violations, warnings)
+    if params.get("min_flush_velocity_m_s") is not None:
+      min_fv = _to_float(params["min_flush_velocity_m_s"], "min_flush_velocity_m_s")
+      _check_lower_limit(
+          "flush_velocity", fv, min_fv, round_digits, margins, violations, warnings, "m/s"
+      )
+
+  # Pump shaft power & NPSH check
+  has_flow = params.get("vol_flow_m3_s") is not None or params.get("gpm") is not None
+  has_head = params.get("head_m") is not None or params.get("head_ft") is not None
+  if has_flow and has_head and params.get("efficiency") is not None:
+    if params.get("vol_flow_m3_s") is not None:
+      q_m3_s = _to_float(params["vol_flow_m3_s"], "vol_flow_m3_s")
+    else:
+      q_m3_s, _ = _convert_units_raw(_to_float(params["gpm"], "gpm"), "GPM", "m3/s")
+    if params.get("head_m") is not None:
+      h_m = _to_float(params["head_m"], "head_m")
+    else:
+      h_m = _to_float(params["head_ft"], "head_ft") * 0.3048
+    eff = _to_float(params["efficiency"], "efficiency")
+    rho = _to_float(params.get("rho_kg_m3", 997.0), "rho_kg_m3")
+    if not (0.0 < eff <= 1.0) or q_m3_s < 0 or h_m < 0:
+      raise ValueError("efficiency must be in (0, 1] and flow/head non-negative")
+    power_kw = (rho * g * q_m3_s * h_m) / (1000.0 * eff)
+    metrics["pump_shaft_power_kw"] = round(power_kw, 4)
+    if params.get("reported_power_kw") is not None:
+      rep_p = _to_float(params["reported_power_kw"], "reported_power_kw")
+      if abs(rep_p - power_kw) / max(power_kw, 1e-9) > rel_tol:
+        violations.append(
+            f"PUMP_POWER_MISMATCH:reported={rep_p:.3f}kW expected={power_kw:.3f}kW"
+        )
+
+  if params.get("npsh_a_m") is not None and params.get("npsh_r_m") is not None:
+    npsh_a = _to_float(params["npsh_a_m"], "npsh_a_m")
+    npsh_r = _to_float(params["npsh_r_m"], "npsh_r_m")
+    npsh_margin = _to_float(params.get("npsh_margin_m", 0.5), "npsh_margin_m")
+    req_npsh = npsh_r + npsh_margin
+    metrics["npsh_required_with_margin_m"] = round(req_npsh, 4)
+    _check_lower_limit(
+        "npsh_a", npsh_a, req_npsh, round_digits, margins, violations, warnings, "m"
+    )
+
+  return _result(
+      "hvac_fire_cfd",
+      metrics=metrics,
+      margins=margins,
+      violations=violations,
+      warnings=warnings,
+  )
+
+
+def _check_hydraulics_shoring(params: dict[str, Any]) -> dict[str, Any]:
+  round_digits = int(params.get("round_digits", 3))
+  metrics: dict[str, Any] = {}
+  margins: dict[str, Any] = {}
+  violations: list[str] = []
+  warnings: list[str] = []
+
+  # Spillway weir & freeboard check
+  if (
+      params.get("weir_coeff") is not None
+      and params.get("crest_length_m") is not None
+      and params.get("head_m") is not None
+  ):
+    c_w = _to_float(params["weir_coeff"], "weir_coeff")
+    l_m = _to_float(params["crest_length_m"], "crest_length_m")
+    h_m = _to_float(params["head_m"], "head_m")
+    if c_w <= 0 or l_m <= 0 or h_m < 0:
+      raise ValueError("invalid spillway weir parameters")
+    q_weir = c_w * l_m * (h_m ** 1.5)
+    metrics["spillway_flow_m3_s"] = round(q_weir, 4)
+    if params.get("design_flow_m3_s") is not None:
+      q_des = _to_float(params["design_flow_m3_s"], "design_flow_m3_s")
+      _check_lower_limit(
+          "spillway_flow", q_weir, q_des, round_digits, margins, violations, warnings, "m3/s"
+      )
+
+  if params.get("dam_top_elev_m") is not None and params.get("wse_elev_m") is not None:
+    top_e = _to_float(params["dam_top_elev_m"], "dam_top_elev_m")
+    wse_e = _to_float(params["wse_elev_m"], "wse_elev_m")
+    fb = top_e - wse_e
+    metrics["freeboard_m"] = round(fb, 4)
+    if params.get("min_freeboard_m") is not None:
+      min_fb = _to_float(params["min_freeboard_m"], "min_freeboard_m")
+      _check_lower_limit(
+          "freeboard", fb, min_fb, round_digits, margins, violations, warnings, "m"
+      )
+
+  # Manning open-channel check
+  if (
+      params.get("manning_n") is not None
+      and params.get("area_m2") is not None
+      and params.get("wetted_perimeter_m") is not None
+      and params.get("slope") is not None
+  ):
+    n_val = _to_float(params["manning_n"], "manning_n")
+    area = _to_float(params["area_m2"], "area_m2")
+    perim = _to_float(params["wetted_perimeter_m"], "wetted_perimeter_m")
+    slope = _to_float(params["slope"], "slope")
+    if n_val <= 0 or area <= 0 or perim <= 0 or slope < 0:
+      raise ValueError("invalid Manning channel parameters")
+    units = str(params.get("units", "si")).strip().lower()
+    k_unit = 1.0 if units == "si" else 1.486
+    r_h = area / perim
+    vel = (k_unit / n_val) * (r_h ** (2.0 / 3.0)) * math.sqrt(slope)
+    q_ch = area * vel
+    metrics["hydraulic_radius"] = round(r_h, 4)
+    metrics["manning_velocity"] = round(vel, 4)
+    metrics["manning_flow"] = round(q_ch, 4)
+    if params.get("min_flow_m3_s") is not None:
+      _check_lower_limit(
+          "channel_flow",
+          q_ch,
+          _to_float(params["min_flow_m3_s"], "min_flow_m3_s"),
+          round_digits,
+          margins,
+          violations,
+          warnings,
+      )
+    if params.get("max_velocity_m_s") is not None:
+      _check_upper_limit(
+          "channel_velocity",
+          vel,
+          _to_float(params["max_velocity_m_s"], "max_velocity_m_s"),
+          round_digits,
+          margins,
+          violations,
+          warnings,
+      )
+
+  # Rankine shoring / retaining wall stability check
+  if (
+      params.get("phi_deg") is not None
+      and params.get("wall_height_m") is not None
+      and params.get("gamma_kn_m3") is not None
+  ):
+    phi = _to_float(params["phi_deg"], "phi_deg")
+    h_w = _to_float(params["wall_height_m"], "wall_height_m")
+    gamma = _to_float(params["gamma_kn_m3"], "gamma_kn_m3")
+    if not (0.0 < phi < 90.0) or h_w <= 0 or gamma <= 0:
+      raise ValueError("phi_deg must be in (0, 90), wall_height_m > 0, gamma_kn_m3 > 0")
+    surcharge = _to_float(params.get("surcharge_kpa", 0.0), "surcharge_kpa")
+    water_h = _to_float(params.get("water_height_m", 0.0), "water_height_m")
+    gamma_w = _to_float(params.get("gamma_w_kn_m3", 9.81), "gamma_w_kn_m3")
+    if surcharge < 0 or water_h < 0 or water_h > h_w:
+      raise ValueError("invalid surcharge_kpa or water_height_m")
+    ka = math.tan(math.radians(45.0 - phi / 2.0)) ** 2
+    kp = math.tan(math.radians(45.0 + phi / 2.0)) ** 2
+    p_soil = 0.5 * ka * gamma * h_w * h_w
+    p_sur = ka * surcharge * h_w
+    p_water = 0.5 * gamma_w * water_h * water_h
+    total_driving = p_soil + p_sur + p_water
+    ot_moment = p_soil * (h_w / 3.0) + p_sur * (h_w / 2.0) + p_water * (water_h / 3.0)
+    metrics["rankine_ka"] = round(ka, 5)
+    metrics["rankine_kp"] = round(kp, 5)
+    metrics["total_active_thrust_kn_m"] = round(total_driving, 4)
+    metrics["overturning_moment_kn_m_per_m"] = round(ot_moment, 4)
+    if params.get("resisting_force_kn") is not None and total_driving > 0:
+      res_f = _to_float(params["resisting_force_kn"], "resisting_force_kn")
+      fs_sl = res_f / total_driving
+      min_fs_sl = _to_float(params.get("min_fs_sliding", 1.5), "min_fs_sliding")
+      metrics["fs_sliding"] = round(fs_sl, 4)
+      _check_lower_limit(
+          "fs_sliding", fs_sl, min_fs_sl, round_digits, margins, violations, warnings
+      )
+    if params.get("overturning_resisting_kn_m") is not None and ot_moment > 0:
+      res_m = _to_float(params["overturning_resisting_kn_m"], "overturning_resisting_kn_m")
+      fs_ot = res_m / ot_moment
+      min_fs_ot = _to_float(params.get("min_fs_overturning", 2.0), "min_fs_overturning")
+      metrics["fs_overturning"] = round(fs_ot, 4)
+      _check_lower_limit(
+          "fs_overturning", fs_ot, min_fs_ot, round_digits, margins, violations, warnings
+      )
+
+  return _result(
+      "hydraulics_shoring",
+      metrics=metrics,
+      margins=margins,
+      violations=violations,
+      warnings=warnings,
+  )
+
+
+def _check_load_combinations(params: dict[str, Any]) -> dict[str, Any]:
+  method = str(params.get("method") or "LRFD").strip().upper()
+  if method not in ("LRFD", "ASD"):
+    raise ValueError("method must be 'LRFD' or 'ASD'")
+  d = _to_float(params.get("D", 0.0), "D")
+  lv = _to_float(params.get("L", 0.0), "L")
+  lr = _to_float(params.get("Lr", 0.0), "Lr")
+  s = _to_float(params.get("S", 0.0), "S")
+  r = _to_float(params.get("R", 0.0), "R")
+  w = _to_float(params.get("W", 0.0), "W")
+  e = _to_float(params.get("E", 0.0), "E")
+  include_rev = bool(params.get("include_reversals", False))
+  round_digits = int(params.get("round_digits", 3))
+
+  roof_max = max(lr, s, r)
+  combos: dict[str, float] = {}
+  if method == "LRFD":
+    combos["1.4D"] = 1.4 * d
+    combos["1.2D+1.6L+0.5(Lr/S/R)"] = 1.2 * d + 1.6 * lv + 0.5 * roof_max
+    combos["1.2D+1.6(Lr/S/R)+max(L,0.5W)"] = 1.2 * d + 1.6 * roof_max + max(lv, 0.5 * abs(w) if include_rev else 0.5 * w)
+    combos["1.2D+1.0W+L+0.5(Lr/S/R)"] = 1.2 * d + 1.0 * w + lv + 0.5 * roof_max
+    combos["0.9D+1.0W"] = 0.9 * d + 1.0 * w
+    combos["1.2D+1.0E+L+0.2S"] = 1.2 * d + 1.0 * e + lv + 0.2 * s
+    combos["0.9D+1.0E"] = 0.9 * d + 1.0 * e
+    if include_rev:
+      combos["1.2D-1.0W+L+0.5(Lr/S/R)"] = 1.2 * d - 1.0 * w + lv + 0.5 * roof_max
+      combos["0.9D-1.0W"] = 0.9 * d - 1.0 * w
+      combos["1.2D-1.0E+L+0.2S"] = 1.2 * d - 1.0 * e + lv + 0.2 * s
+      combos["0.9D-1.0E"] = 0.9 * d - 1.0 * e
+  else:
+    combos["D"] = d
+    combos["D+L"] = d + lv
+    combos["D+(Lr/S/R)"] = d + roof_max
+    combos["D+0.75L+0.75(Lr/S/R)"] = d + 0.75 * lv + 0.75 * roof_max
+    combos["D+0.6W"] = d + 0.6 * w
+    combos["D+0.75L+0.75(0.6W)+0.75(Lr/S/R)"] = d + 0.75 * lv + 0.45 * w + 0.75 * roof_max
+    combos["0.6D+0.6W"] = 0.6 * d + 0.6 * w
+    combos["D+0.7E"] = d + 0.7 * e
+    combos["D+0.75L+0.75(0.7E)+0.75S"] = d + 0.75 * lv + 0.525 * e + 0.75 * s
+    combos["0.6D+0.7E"] = 0.6 * d + 0.7 * e
+    if include_rev:
+      combos["D-0.6W"] = d - 0.6 * w
+      combos["D+0.75L-0.75(0.6W)+0.75(Lr/S/R)"] = d + 0.75 * lv - 0.45 * w + 0.75 * roof_max
+      combos["0.6D-0.6W"] = 0.6 * d - 0.6 * w
+      combos["D-0.7E"] = d - 0.7 * e
+      combos["D+0.75L-0.75(0.7E)+0.75S"] = d + 0.75 * lv - 0.525 * e + 0.75 * s
+      combos["0.6D-0.7E"] = 0.6 * d - 0.7 * e
+
+  ctrl_name = max(combos, key=lambda k: combos[k])
+  ctrl_val = combos[ctrl_name]
+  min_name = min(combos, key=lambda k: combos[k])
+  min_val = combos[min_name]
+  abs_ctrl_name = max(combos, key=lambda k: abs(combos[k]))
+  abs_ctrl_val = abs(combos[abs_ctrl_name])
+
+  metrics: dict[str, Any] = {
+      "method": method,
+      "controlling_combo": ctrl_name,
+      "controlling_value": round(ctrl_val, 4),
+      "min_combo": min_name,
+      "min_value": round(min_val, 4),
+      "abs_controlling_combo": abs_ctrl_name,
+      "abs_controlling_value": round(abs_ctrl_val, 4),
+      "combinations": {k: round(v, 4) for k, v in combos.items()},
+  }
+  margins: dict[str, Any] = {}
+  violations: list[str] = []
+  warnings: list[str] = []
+
+  if params.get("reported_controlling") is not None:
+    rep_c = str(params["reported_controlling"]).strip()
+    rep_norm = rep_c.replace(" ", "").lower()
+    ok_names = {ctrl_name.replace(" ", "").lower(), abs_ctrl_name.replace(" ", "").lower()}
+    if rep_norm not in ok_names:
+      violations.append(
+          f"CONTROLLING_COMBO_MISMATCH:reported={rep_c} expected={ctrl_name}"
+      )
+
+  if params.get("capacity") is not None:
+    cap = _to_float(params["capacity"], "capacity")
+    if cap <= 0:
+      raise ValueError("capacity must be > 0")
+    demand_env = abs_ctrl_val if include_rev else max(0.0, ctrl_val)
+    dcr = demand_env / cap
+    max_dcr = _to_float(params.get("max_dcr", 1.0), "max_dcr")
+    metrics["dcr"] = round(dcr, 5)
+    _check_upper_limit("dcr", dcr, max_dcr, round_digits, margins, violations, warnings)
+
+  return _result(
+      "load_combinations",
+      metrics=metrics,
+      margins=margins,
+      violations=violations,
+      warnings=warnings,
+  )
+
+
 _HANDLERS = {
     "units_convert": _check_units_convert,
     "mechanical_hydronics": _check_mechanical_hydronics,
@@ -1012,6 +1597,10 @@ _HANDLERS = {
     "structural_equilibrium": _check_structural_equilibrium,
     "civil_datum_geotech": _check_civil_datum_geotech,
     "cad_clearance_continuity": _check_cad_clearance_continuity,
+    "cost_lcc_reconcile": _check_cost_lcc_reconcile,
+    "hvac_fire_cfd": _check_hvac_fire_cfd,
+    "hydraulics_shoring": _check_hydraulics_shoring,
+    "load_combinations": _check_load_combinations,
 }
 
 VALID_CHECK_TYPES = tuple(_HANDLERS)
