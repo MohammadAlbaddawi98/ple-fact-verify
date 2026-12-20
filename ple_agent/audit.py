@@ -9,7 +9,10 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import shlex
+import tempfile
+import time
 import zlib
 from typing import Any
 
@@ -203,7 +206,7 @@ print(json.dumps({"ok": True, "changed": changed}))
 # Receives JSON payload via base64 argv[1] (or stdin when argv[1] == "-"):
 #   {"paths": [...], "active_facts": [...], "superseded": [...]}
 _AUDIT_PY = r"""
-import ast, base64, csv, hashlib, itertools, json, math, os, re, shutil, subprocess, sys, tempfile, zipfile
+import ast, base64, csv, hashlib, itertools, json, math, os, re, shutil, subprocess, sys, tempfile, time, zipfile
 import xml.etree.ElementTree as ET
 
 raw_b64 = sys.stdin.read().strip() if len(sys.argv) > 1 and sys.argv[1] == "-" else sys.argv[1]
@@ -229,7 +232,13 @@ report = {
     "fact_coverage": {},
 }
 
+_seen_defects = set()
+
 def add_defect(path, code, msg):
+    key = (path, code, msg)
+    if key in _seen_defects:
+        return
+    _seen_defects.add(key)
     report["ok"] = False
     report["hard_defects"].append({"path": path, "code": code, "message": msg})
 
@@ -690,16 +699,111 @@ def audit_ifc(path, label):
             info["entities"] = sum(1 for _ in model)
         if info["entities"] == 0:
             add_defect(label, "EMPTY_IFC", "IFC file contains 0 entities")
-        elif hasattr(model, "by_type"):
+        else:
+            if hasattr(model, "by_type"):
+                try:
+                    if not model.by_type("IfcUnitAssignment"):
+                        add_warning(label, "IFC_MISSING_UNITS", "IFC model has no IfcUnitAssignment entity")
+                    if not model.by_type("IfcProject"):
+                        add_warning(label, "IFC_MISSING_PROJECT", "IFC model has no IfcProject entity")
+                except Exception:
+                    pass
+            # 1) EXPRESS schema & rule validation (matches PLE CAD/BIM graders)
             try:
-                if not model.by_type("IfcUnitAssignment"):
-                    add_warning(label, "IFC_MISSING_UNITS", "IFC model has no IfcUnitAssignment entity")
-                if not model.by_type("IfcProject"):
-                    add_warning(label, "IFC_MISSING_PROJECT", "IFC model has no IfcProject entity")
-            except Exception:
+                import ifcopenshell.validate as _ifc_validate
+                v_logger = _ifc_validate.json_logger()
+                _ifc_validate.validate(model, v_logger, express_rules=True)
+                v_errs = []
+                v_warns = []
+                for st in getattr(v_logger, "statements", None) or ():
+                    if not isinstance(st, dict):
+                        v_errs.append(str(st)[:160])
+                        continue
+                    lvl = str(st.get("level") or "error").lower()
+                    msg = str(st.get("message") or "").replace("\n", " ").strip()[:160]
+                    attr = str(st.get("attribute") or "")[:80]
+                    inst = str(st.get("instance") or "")[:80]
+                    entry = f"{attr}: {msg}" if attr else msg
+                    if inst:
+                        entry = f"{entry} ({inst})"
+                    if lvl == "warning":
+                        v_warns.append(entry)
+                    else:
+                        v_errs.append(entry)
+                info["schema_errors"] = len(v_errs)
+                if v_errs:
+                    add_defect(
+                        label,
+                        "IFC_SCHEMA_VIOLATION",
+                        f"{len(v_errs)} schema/EXPRESS violation(s), first: {'; '.join(v_errs[:5])}",
+                    )
+                if v_warns:
+                    add_warning(
+                        label,
+                        "IFC_SCHEMA_WARNING",
+                        f"{len(v_warns)} schema warning(s), first: {'; '.join(v_warns[:3])}",
+                    )
+            except ImportError:
                 pass
+            except Exception as v_exc:
+                add_warning(label, "IFC_VALIDATE_ERROR", f"ifcopenshell.validate failed: {str(v_exc)[:160]}")
+            # 2) Bounded 3D Body geometry tessellation check
+            try:
+                import ifcopenshell.geom as _ifc_geom
+                GEOM_TYPES = frozenset({
+                    "SweptSolid", "Brep", "CSG", "Clipping", "Tessellation",
+                    "SolidModel", "MappedRepresentation", "SurfaceModel", "AdvancedSweptSolid",
+                })
+                SKIP_GEOM_CLASSES = ("IfcOpeningElement", "IfcSpace", "IfcAnnotation", "IfcGrid")
+                geom_settings = _ifc_geom.settings()
+                t0 = time.monotonic()
+                geom_checked = 0
+                geom_failures = []
+                for elem in model.by_type("IfcProduct"):
+                    if geom_checked >= 120 or (time.monotonic() - t0) >= 10.0:
+                        break
+                    if elem.is_a() in SKIP_GEOM_CLASSES:
+                        continue
+                    rep = getattr(elem, "Representation", None)
+                    if rep is None:
+                        continue
+                    has_body = False
+                    for r in getattr(rep, "Representations", None) or ():
+                        if not getattr(r, "Items", None):
+                            continue
+                        if (
+                            getattr(r, "RepresentationIdentifier", None) == "Body"
+                            or getattr(r, "RepresentationType", None) in GEOM_TYPES
+                        ):
+                            has_body = True
+                            break
+                    if not has_body:
+                        continue
+                    geom_checked += 1
+                    ename = str(getattr(elem, "Name", None) or getattr(elem, "GlobalId", None) or elem.id())
+                    try:
+                        shape = _ifc_geom.create_shape(geom_settings, elem)
+                        geom = getattr(shape, "geometry", None)
+                        verts = getattr(geom, "verts", None)
+                        if verts is None or len(verts) == 0:
+                            geom_failures.append(f"{elem.is_a()} '{ename}': empty tessellation")
+                    except Exception as g_exc:
+                        geom_failures.append(f"{elem.is_a()} '{ename}': {str(g_exc)[:100]}")
+                info["geom_checked"] = geom_checked
+                info["geom_failures"] = len(geom_failures)
+                if geom_failures:
+                    add_defect(
+                        label,
+                        "IFC_GEOM_TESSELLATION_ERROR",
+                        f"{len(geom_failures)}/{geom_checked} product(s) failed Body tessellation: {'; '.join(geom_failures[:6])}",
+                    )
+            except ImportError:
+                pass
+            except Exception as g_top_exc:
+                add_warning(label, "IFC_GEOM_CHECK_ERROR", f"ifcopenshell.geom check failed: {str(g_top_exc)[:160]}")
     except ImportError:
-        info["note"] = "ifcopenshell not installed; STEP header and footer verified"
+        info["needs_host_ifc_audit"] = True
+        info["note"] = "ifcopenshell not installed in task container; deferring to harness IFC auditor"
     except Exception as exc:
         add_defect(label, "CORRUPT_IFC", f"ifcopenshell failed to open IFC: {exc}")
     return info
@@ -843,8 +947,80 @@ def audit_zip(path, label):
         add_defect(label, "CORRUPT_ZIP", f"Failed to inspect ZIP: {exc}")
     return info
 
+def split_zip_member_path(p):
+    m = re.search(r"\.zip/", p, re.IGNORECASE)
+    if not m:
+        return None
+    zip_path = p[: m.end() - 1]
+    member_raw = p[m.end() :]
+    member_norm = member_raw.replace("\\", "/").lstrip("./")
+    if not member_norm:
+        return None
+    return zip_path, member_norm
+
+zip_path_set = {os.path.normpath(x) for x in paths if isinstance(x, str) and x.lower().endswith(".zip")}
+
 for p in paths:
     if not os.path.lexists(p):
+        zm = split_zip_member_path(p)
+        if zm is not None:
+            zip_path, member_norm = zm
+            if not os.path.lexists(zip_path):
+                add_defect(zip_path, "MISSING_FILE", "Expected deliverable path does not exist on disk")
+                report["files"][p] = {"exists": False, "in_zip": zip_path, "member": member_norm}
+                continue
+            if not zipfile.is_zipfile(zip_path):
+                add_defect(zip_path, "CORRUPT_ZIP", "Not a valid ZIP archive")
+                report["files"][p] = {"exists": False, "in_zip": zip_path, "member": member_norm}
+                continue
+            try:
+                with zipfile.ZipFile(zip_path, "r") as zf:
+                    entries = [
+                        (zi, zi.filename.replace("\\", "/").lstrip("./"))
+                        for zi in zf.infolist()
+                        if not zi.is_dir()
+                    ]
+                    matched = next((e for e in entries if e[1] == member_norm), None)
+                    if matched is None and "/" not in member_norm:
+                        bn_matches = [e for e in entries if os.path.basename(e[1]) == member_norm]
+                        if len(bn_matches) == 1:
+                            matched = bn_matches[0]
+                    if matched is not None:
+                        zi, matched_name = matched
+                        entry = {
+                            "exists": True,
+                            "in_zip": zip_path,
+                            "member": matched_name,
+                            "size": zi.file_size,
+                        }
+                        if os.path.normpath(zip_path) not in zip_path_set:
+                            member_label = f"{zip_path}::{zi.filename}"
+                            if zi.file_size == 0:
+                                add_defect(member_label, "EMPTY_FILE", "Zero-byte member inside ZIP")
+                            elif zi.file_size > MAX_FILE_BYTES:
+                                add_defect(member_label, "OVER_SIZE_LIMIT", f"Member exceeds 95 MiB ({zi.file_size}B)")
+                            else:
+                                norm_m = os.path.normpath(zi.filename)
+                                if norm_m.startswith("..") or os.path.isabs(norm_m):
+                                    add_defect(member_label, "UNSAFE_ZIP_PATH", "Archive member path escapes root")
+                                else:
+                                    tmpdir = tempfile.mkdtemp(prefix="ple_zmem_audit_")
+                                    try:
+                                        target = os.path.join(tmpdir, norm_m)
+                                        os.makedirs(os.path.dirname(target), exist_ok=True)
+                                        with zf.open(zi) as src, open(target, "wb") as dst:
+                                            shutil.copyfileobj(src, dst)
+                                        entry["details"] = audit_single_file(target, member_label, depth=1)
+                                    finally:
+                                        shutil.rmtree(tmpdir, ignore_errors=True)
+                        report["files"][p] = entry
+                    else:
+                        add_defect(p, "MISSING_ZIP_MEMBER", f"Expected member '{member_norm}' not found inside '{zip_path}'")
+                        report["files"][p] = {"exists": False, "in_zip": zip_path, "member": member_norm}
+            except Exception as exc:
+                add_defect(zip_path, "CORRUPT_ZIP", f"Failed to inspect ZIP: {exc}")
+                report["files"][p] = {"exists": False, "in_zip": zip_path, "member": member_norm}
+            continue
         add_defect(p, "MISSING_FILE", "Expected deliverable path does not exist on disk")
         report["files"][p] = {"exists": False}
         continue
@@ -952,6 +1128,179 @@ for af in active_facts[:40]:
 
 print(json.dumps(report))
 """
+
+
+def audit_ifc_bytes_locally(data: bytes, label: str) -> dict[str, Any]:
+  """Runs host-side ifcopenshell EXPRESS schema + 3D Body tessellation audit.
+
+  Imports `ifcopenshell` lazily so harness startup stays fast (<1s).
+  """
+  hard_defects: list[dict[str, str]] = []
+  warnings: list[dict[str, str]] = []
+  details: dict[str, Any] = {}
+  seen_defects: set[tuple[str, str, str]] = set()
+
+  def _add_defect(path: str, code: str, msg: str) -> None:
+    key = (path, code, msg)
+    if key not in seen_defects:
+      seen_defects.add(key)
+      hard_defects.append({"path": path, "code": code, "message": msg})
+
+  def _add_warning(path: str, code: str, msg: str) -> None:
+    warnings.append({"path": path, "code": code, "message": msg})
+
+  try:
+    import ifcopenshell  # pylint: disable=import-outside-toplevel
+  except ImportError:
+    return {
+        "ran": False,
+        "hard_defects": [],
+        "warnings": [],
+        "details": {"note": "ifcopenshell not installed on host"},
+    }
+
+  head = data[:256].decode("ascii", "replace")
+  tail = data[-1024:].decode("ascii", "replace")
+  if "ISO-10303-21" not in head:
+    _add_defect(label, "INVALID_IFC", "Missing ISO-10303-21 STEP header")
+    return {"ran": True, "hard_defects": hard_defects, "warnings": warnings, "details": details}
+  if "END-ISO-10303-21" not in tail:
+    _add_defect(label, "TRUNCATED_IFC", "Missing END-ISO-10303-21 STEP footer (file appears truncated)")
+    return {"ran": True, "hard_defects": hard_defects, "warnings": warnings, "details": details}
+
+  tmp_path = ""
+  try:
+    with tempfile.NamedTemporaryFile(suffix=".ifc", delete=False) as tf:
+      tf.write(data)
+      tmp_path = tf.name
+    try:
+      model = ifcopenshell.open(tmp_path)
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+      _add_defect(label, "CORRUPT_IFC", f"ifcopenshell failed to open IFC: {exc}")
+      return {"ran": True, "hard_defects": hard_defects, "warnings": warnings, "details": details}
+
+    details["schema"] = model.schema
+    try:
+      details["entities"] = len(model)
+    except TypeError:
+      details["entities"] = sum(1 for _ in model)
+    if details["entities"] == 0:
+      _add_defect(label, "EMPTY_IFC", "IFC file contains 0 entities")
+      return {"ran": True, "hard_defects": hard_defects, "warnings": warnings, "details": details}
+
+    if hasattr(model, "by_type"):
+      try:
+        if not model.by_type("IfcUnitAssignment"):
+          _add_warning(label, "IFC_MISSING_UNITS", "IFC model has no IfcUnitAssignment entity")
+        if not model.by_type("IfcProject"):
+          _add_warning(label, "IFC_MISSING_PROJECT", "IFC model has no IfcProject entity")
+      except Exception:  # pylint: disable=broad-exception-caught
+        pass
+
+    try:
+      import ifcopenshell.validate as _ifc_validate  # pylint: disable=import-outside-toplevel
+      v_logger = _ifc_validate.json_logger()
+      _ifc_validate.validate(model, v_logger, express_rules=True)
+      v_errs: list[str] = []
+      v_warns: list[str] = []
+      for st in getattr(v_logger, "statements", None) or ():
+        if not isinstance(st, dict):
+          v_errs.append(str(st)[:160])
+          continue
+        lvl = str(st.get("level") or "error").lower()
+        msg = str(st.get("message") or "").replace("\n", " ").strip()[:160]
+        attr = str(st.get("attribute") or "")[:80]
+        inst = str(st.get("instance") or "")[:80]
+        entry = f"{attr}: {msg}" if attr else msg
+        if inst:
+          entry = f"{entry} ({inst})"
+        if lvl == "warning":
+          v_warns.append(entry)
+        else:
+          v_errs.append(entry)
+      details["schema_errors"] = len(v_errs)
+      if v_errs:
+        _add_defect(
+            label,
+            "IFC_SCHEMA_VIOLATION",
+            f"{len(v_errs)} schema/EXPRESS violation(s), first: {'; '.join(v_errs[:5])}",
+        )
+      if v_warns:
+        _add_warning(
+            label,
+            "IFC_SCHEMA_WARNING",
+            f"{len(v_warns)} schema warning(s), first: {'; '.join(v_warns[:3])}",
+        )
+    except ImportError:
+      pass
+    except Exception as v_exc:  # pylint: disable=broad-exception-caught
+      _add_warning(label, "IFC_VALIDATE_ERROR", f"ifcopenshell.validate failed: {str(v_exc)[:160]}")
+
+    try:
+      import ifcopenshell.geom as _ifc_geom  # pylint: disable=import-outside-toplevel
+      geom_types = frozenset({
+          "SweptSolid", "Brep", "CSG", "Clipping", "Tessellation",
+          "SolidModel", "MappedRepresentation", "SurfaceModel", "AdvancedSweptSolid",
+      })
+      skip_classes = ("IfcOpeningElement", "IfcSpace", "IfcAnnotation", "IfcGrid")
+      geom_settings = _ifc_geom.settings()
+      t0 = time.monotonic()
+      geom_checked = 0
+      geom_failures: list[str] = []
+      for elem in model.by_type("IfcProduct"):
+        if geom_checked >= 120 or (time.monotonic() - t0) >= 10.0:
+          break
+        if elem.is_a() in skip_classes:
+          continue
+        rep = getattr(elem, "Representation", None)
+        if rep is None:
+          continue
+        has_body = False
+        for r in getattr(rep, "Representations", None) or ():
+          if not getattr(r, "Items", None):
+            continue
+          if (
+              getattr(r, "RepresentationIdentifier", None) == "Body"
+              or getattr(r, "RepresentationType", None) in geom_types
+          ):
+            has_body = True
+            break
+        if not has_body:
+          continue
+        geom_checked += 1
+        ename = str(getattr(elem, "Name", None) or getattr(elem, "GlobalId", None) or elem.id())
+        try:
+          shape = _ifc_geom.create_shape(geom_settings, elem)
+          geom = getattr(shape, "geometry", None)
+          verts = getattr(geom, "verts", None)
+          if verts is None or len(verts) == 0:
+            geom_failures.append(f"{elem.is_a()} '{ename}': empty tessellation")
+        except Exception as g_exc:  # pylint: disable=broad-exception-caught
+          geom_failures.append(f"{elem.is_a()} '{ename}': {str(g_exc)[:100]}")
+      details["geom_checked"] = geom_checked
+      details["geom_failures"] = len(geom_failures)
+      if geom_failures:
+        _add_defect(
+            label,
+            "IFC_GEOM_TESSELLATION_ERROR",
+            f"{len(geom_failures)}/{geom_checked} product(s) failed Body tessellation: {'; '.join(geom_failures[:6])}",
+        )
+    except ImportError:
+      pass
+    except Exception as g_top_exc:  # pylint: disable=broad-exception-caught
+      _add_warning(label, "IFC_GEOM_CHECK_ERROR", f"ifcopenshell.geom check failed: {str(g_top_exc)[:160]}")
+  finally:
+    if tmp_path:
+      try:
+        os.unlink(tmp_path)
+      except OSError:
+        pass
+  return {
+      "ran": True,
+      "hard_defects": hard_defects,
+      "warnings": warnings,
+      "details": details,
+  }
 
 
 def build_preflight_command(workdir: str) -> str:

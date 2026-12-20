@@ -8,3 +8,5 @@ Third-Party Notices:
 - Streaming response accumulation and provider compatibility patterns in
   `ple_agent/client.py` build on `sample_submissions/custom-openai/serve.py`
   from google-research/ple (Copyright 2026 Google LLC, Apache License 2.0).
+- `ifcopenshell` (LGPL-3.0) is installed at container build time as an external
+  PyPI runtime dependency (not vendored in this Apache-2.0 source tree).

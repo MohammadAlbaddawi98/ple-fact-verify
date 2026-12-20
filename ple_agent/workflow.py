@@ -80,6 +80,64 @@ _DELIVERABLE_HINT_RE = re.compile(
 )
 
 
+def _path_defect_count(defects: list[dict[str, Any]], path: str) -> int:
+  p_low = path.lower()
+  prefix_member = f"{path}::"
+  prefix_zip = f"{p_low}/"
+  count = 0
+  for d in defects:
+    if not isinstance(d, dict):
+      continue
+    dp = str(d.get("path") or "")
+    if dp == path or dp.startswith(prefix_member) or dp.lower().startswith(prefix_zip):
+      count += 1
+  return count
+
+
+def should_rollback_repair(
+    pre_hard: list[dict[str, Any]],
+    post_hard: list[dict[str, Any]],
+    pre_paths: set[str],
+    post_paths: set[str],
+    post_files: dict[str, Any],
+) -> tuple[bool, str]:
+  """Decides whether a repair round regressed deliverables enough to roll back."""
+  if len(post_hard) <= len(pre_hard):
+    return False, f"hard defects did not increase ({len(pre_hard)} -> {len(post_hard)})"
+  missing_codes = {"MISSING_FILE", "NO_DELIVERABLES_FOUND"}
+  pre_missing = sum(
+      1 for d in pre_hard if isinstance(d, dict) and str(d.get("code") or "") in missing_codes
+  )
+  post_missing = sum(
+      1 for d in post_hard if isinstance(d, dict) and str(d.get("code") or "") in missing_codes
+  )
+  if post_missing > pre_missing:
+    return True, f"missing deliverables increased ({pre_missing} -> {post_missing})"
+  pre_existing_regressed = any(
+      _path_defect_count(post_hard, p) > _path_defect_count(pre_hard, p)
+      for p in pre_paths
+  )
+  extra_created = sorted(post_paths - pre_paths)
+  new_valid = [
+      p
+      for p in extra_created
+      if isinstance(post_files.get(p), dict)
+      and post_files[p].get("exists")
+      and _path_defect_count(post_hard, p) == 0
+  ]
+  if new_valid and not pre_existing_regressed:
+    return (
+        False,
+        f"repair created {len(new_valid)} valid new deliverable(s) without regressing pre-existing files",
+    )
+  if post_missing < pre_missing and not pre_existing_regressed:
+    return (
+        False,
+        f"repair reduced missing deliverables ({pre_missing} -> {post_missing}) without regressing pre-existing files",
+    )
+  return True, f"repair increased hard export defects ({len(pre_hard)} -> {len(post_hard)})"
+
+
 def _instruction_expects_deliverables(instruction: str) -> bool:
   return bool(_DELIVERABLE_HINT_RE.search(instruction or ""))
 
@@ -341,7 +399,7 @@ class WorkflowRunner:
 
   def _resolved_candidate_paths(self) -> set[str]:
     return {
-        self.tools.resolve_path(p)
+        self.tools.canonical_disk_path(p)
         for p in self.state.candidate_deliverable_paths()
         if p
     }
@@ -608,22 +666,27 @@ class WorkflowRunner:
           max_turns=self.config.max_repair_turns,
       )
       post_audit, post_audit_summary = await self.tools.run_audit()
-      post_hard_defects = len(post_audit.get("hard_defects") or [])
+      post_hard = list(post_audit.get("hard_defects") or [])
+      post_paths = self._resolved_candidate_paths()
 
-      # Automatic rollback guard: if repair regressed deterministic hard checks
-      # (e.g., corrupted a file, dropped a deliverable, introduced formula errors),
-      # restore the exact pre-repair snapshot atomically, clean up newly
-      # created broken files, and restore pre-repair final_message!
-      if pre_snap is not None and post_hard_defects > pre_hard_defects:
-        extra_created = sorted(self._resolved_candidate_paths() - pre_paths)
+      # Automatic rollback guard: roll back only on true regressions (missing
+      # deliverables increasing, pre-existing files degrading, or adding only
+      # broken files), while preserving valid newly created deliverables in the
+      # project directory.
+      do_rb, rb_reason = should_rollback_repair(
+          effective_hard,
+          post_hard,
+          pre_paths,
+          post_paths,
+          post_audit.get("files") or {},
+      )
+      if pre_snap is not None and do_rb:
+        extra_created = sorted(post_paths - pre_paths)
         rb_msg = await self.tools.rollback_snapshot(
             pre_snap.snapshot_id, remove_extra_paths=extra_created
         )
         self.session.final_message = summary
-        await self.session.log(
-            f"ROLLBACK triggered: repair increased hard export defects"
-            f" ({pre_hard_defects} -> {post_hard_defects}). {rb_msg}"
-        )
+        await self.session.log(f"ROLLBACK triggered: {rb_reason}. {rb_msg}")
         audit_report, audit_summary = await self.tools.run_audit(discover=False)
         break
 
@@ -632,6 +695,63 @@ class WorkflowRunner:
       if self.state.candidate_deliverable_paths():
         await self.tools.take_snapshot(f"post_repair_{round_idx + 1}")
         last_accepted_snap = self.state.snapshots[-1]
+
+      # Bounded surgical export-fix pass when repair preserved/created valid
+      # deliverables but deterministic export/IFC/PDF/XLSX defects remain.
+      if (
+          post_hard
+          and self._has_time_for(self.finish_margin + 90.0)
+      ):
+        await self.session.log(
+            f"export-fix pass triggered ({len(post_hard)} remaining hard defect(s); {rb_reason})"
+        )
+        pre_fix_snap = last_accepted_snap
+        pre_fix_paths = set(post_paths)
+        pre_fix_hard = list(post_hard)
+        pre_fix_summary = summary
+        fix_msg = prompts.REPAIR_PROMPT_TEMPLATE.format(
+            verdict=(
+                "Deterministic export audit still reports actionable hard"
+                " defects after repair."
+            ),
+            audit_section=f"## Latest Deterministic Export Audit\n{post_audit_summary}",
+        )
+        work_messages.append({"role": "user", "content": fix_msg})
+        fix_summary = await self._run_loop(
+            work_messages,
+            solver_tools,
+            reserve_sec=self.finish_margin,
+            role="repair",
+            read_only=False,
+            update_final=True,
+            max_turns=8,
+        )
+        post_audit2, post_audit_summary2 = await self.tools.run_audit()
+        post_hard2 = list(post_audit2.get("hard_defects") or [])
+        post_paths2 = self._resolved_candidate_paths()
+        do_rb2, rb_reason2 = should_rollback_repair(
+            pre_fix_hard,
+            post_hard2,
+            pre_fix_paths,
+            post_paths2,
+            post_audit2.get("files") or {},
+        )
+        if pre_fix_snap is not None and do_rb2:
+          extra_fix = sorted(post_paths2 - pre_fix_paths)
+          rb_msg2 = await self.tools.rollback_snapshot(
+              pre_fix_snap.snapshot_id, remove_extra_paths=extra_fix
+          )
+          self.session.final_message = pre_fix_summary
+          await self.session.log(
+              f"ROLLBACK triggered (export-fix): {rb_reason2}. {rb_msg2}"
+          )
+          audit_report, audit_summary = await self.tools.run_audit(discover=False)
+        else:
+          summary = fix_summary or summary
+          audit_report, audit_summary = post_audit2, post_audit_summary2
+          if self.state.candidate_deliverable_paths():
+            await self.tools.take_snapshot(f"post_exportfix_{round_idx + 1}")
+            last_accepted_snap = self.state.snapshots[-1]
 
     return summary
 

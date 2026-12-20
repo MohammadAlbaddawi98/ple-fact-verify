@@ -7,11 +7,14 @@ reopened-deliverable auditing.
 
 from __future__ import annotations
 
+import asyncio
+import io
 import json
 import posixpath
 import re
 import secrets
 import shlex
+import zipfile
 from typing import Any
 
 import taskbridge
@@ -347,6 +350,14 @@ class ToolExecutor:
         return posixpath.normpath(posixpath.join(self.state.project_root, norm_rel))
     return self.resolve_path(path)
 
+  def canonical_disk_path(self, path: str) -> str:
+    """Resolves a deliverable path to its backing regular file (maps `*.zip/<member>` to `*.zip`)."""
+    resolved = self.resolve_audit_path(path)
+    m = re.search(r"\.zip/", resolved, re.IGNORECASE)
+    if m:
+      return resolved[: m.end() - 1]
+    return resolved
+
   async def connect_mcp(self) -> str:
     """Connects to all declared task MCP servers and sets direct vs catalog mode."""
     for spec in self.session.mcp_servers:
@@ -575,8 +586,7 @@ class ToolExecutor:
     if paths is None and discover:
       await self.discover_modified_deliverables()
     raw_paths = paths or self.state.candidate_deliverable_paths()
-    resolver = self.resolve_audit_path if paths else self.resolve_path
-    resolved = [resolver(p) for p in raw_paths if p]
+    resolved = list(dict.fromkeys(self.resolve_audit_path(p) for p in raw_paths if p))
     stale = [
         {
             "fact_id": f.fact_id,
@@ -640,6 +650,7 @@ class ToolExecutor:
     )
     res = await self.session.exec(cmd, timeout_sec=60)
     parsed = audit.parse_audit_output(res.get("output") or "")
+    await self._run_host_ifc_fallback(parsed)
     if competing_warnings:
       parsed.setdefault("warnings", []).extend(competing_warnings)
     if track_verifier:
@@ -647,12 +658,115 @@ class ToolExecutor:
     self.state.last_audit = parsed
     return parsed, audit.format_audit_summary(parsed)
 
+  async def _run_host_ifc_fallback(self, parsed: dict[str, Any]) -> None:
+    """Audits IFC files on the harness host when the task container lacks `ifcopenshell`."""
+    files = parsed.get("files") or {}
+    if not isinstance(files, dict):
+      return
+    hard_defects = parsed.setdefault("hard_defects", [])
+    warnings = parsed.setdefault("warnings", [])
+    seen_defects = {
+        (str(d.get("path") or ""), str(d.get("code") or ""), str(d.get("message") or ""))
+        for d in hard_defects
+        if isinstance(d, dict)
+    }
+    max_ifc_fetch_bytes = 9_500_000
+    zip_cache: dict[str, bytes | None] = {}
+
+    def _merge(target_details: dict[str, Any], host_res: dict[str, Any]) -> None:
+      target_details.pop("needs_host_ifc_audit", None)
+      target_details.update(host_res.get("details") or {})
+      for d in host_res.get("hard_defects") or []:
+        key = (str(d.get("path") or ""), str(d.get("code") or ""), str(d.get("message") or ""))
+        if key not in seen_defects:
+          seen_defects.add(key)
+          hard_defects.append(d)
+      warnings.extend(host_res.get("warnings") or [])
+
+    for fpath, finfo in files.items():
+      if not isinstance(finfo, dict) or not finfo.get("exists") or finfo.get("is_dir"):
+        continue
+      details = finfo.get("details")
+      if not isinstance(details, dict):
+        continue
+      fsize = int(finfo.get("size") or 0)
+      # Direct `.ifc` file or standalone zip-member `.ifc` file
+      if details.get("needs_host_ifc_audit") is True and 0 < fsize <= max_ifc_fetch_bytes:
+        raw_bytes: bytes | None = None
+        label = fpath
+        if finfo.get("in_zip") and finfo.get("member"):
+          zpath = str(finfo["in_zip"])
+          member_name = str(finfo["member"])
+          label = f"{zpath}::{member_name}"
+          if zpath not in zip_cache:
+            try:
+              zip_cache[zpath] = await self.session.read_file(zpath)
+            except Exception:  # pylint: disable=broad-exception-caught
+              zip_cache[zpath] = None
+          zbytes = zip_cache[zpath]
+          if zbytes and len(zbytes) <= max_ifc_fetch_bytes:
+            try:
+              with zipfile.ZipFile(io.BytesIO(zbytes), "r") as zf:
+                cand = next(
+                    (
+                        zi
+                        for zi in zf.infolist()
+                        if not zi.is_dir() and zi.filename.replace("\\", "/").lstrip("./") == member_name
+                    ),
+                    None,
+                )
+                if cand is not None:
+                  raw_bytes = zf.read(cand)
+            except Exception:  # pylint: disable=broad-exception-caught
+              raw_bytes = None
+        else:
+          try:
+            raw_bytes = await self.session.read_file(fpath)
+          except Exception:  # pylint: disable=broad-exception-caught
+            raw_bytes = None
+        if raw_bytes:
+          host_res = await asyncio.to_thread(audit.audit_ifc_bytes_locally, raw_bytes, label)
+          if host_res.get("ran"):
+            _merge(details, host_res)
+      # `.ifc` members nested inside an audited `.zip` file
+      nested = details.get("nested")
+      if isinstance(nested, dict) and 0 < fsize <= max_ifc_fetch_bytes:
+        needed_members = [
+            mname
+            for mname, mdet in nested.items()
+            if isinstance(mdet, dict) and mdet.get("needs_host_ifc_audit") is True
+        ]
+        if needed_members:
+          if fpath not in zip_cache:
+            try:
+              zip_cache[fpath] = await self.session.read_file(fpath)
+            except Exception:  # pylint: disable=broad-exception-caught
+              zip_cache[fpath] = None
+          zbytes = zip_cache[fpath]
+          if zbytes:
+            try:
+              with zipfile.ZipFile(io.BytesIO(zbytes), "r") as zf:
+                for mname in needed_members:
+                  try:
+                    mbytes = zf.read(mname)
+                  except Exception:  # pylint: disable=broad-exception-caught
+                    continue
+                  if 0 < len(mbytes) <= max_ifc_fetch_bytes:
+                    host_res = await asyncio.to_thread(
+                        audit.audit_ifc_bytes_locally, mbytes, f"{fpath}::{mname}"
+                    )
+                    if host_res.get("ran"):
+                      _merge(nested[mname], host_res)
+            except Exception:  # pylint: disable=broad-exception-caught
+              pass
+    parsed["ok"] = not bool(hard_defects)
+
   async def compute_deliverable_hashes(
       self, paths: list[str] | None = None
   ) -> dict[str, str] | None:
     """Computes SHA-256 digests of candidate deliverables; returns None on exec error."""
     raw_paths = paths or self.state.candidate_deliverable_paths()
-    resolved = [self.resolve_path(p) for p in raw_paths if p]
+    resolved = list(dict.fromkeys(self.canonical_disk_path(p) for p in raw_paths if p))
     if not resolved:
       return {}
     try:
@@ -675,7 +789,7 @@ class ToolExecutor:
     if paths is None:
       await self.discover_modified_deliverables()
     raw_paths = paths or self.state.candidate_deliverable_paths()
-    resolved = [self.resolve_path(p) for p in raw_paths if p]
+    resolved = list(dict.fromkeys(self.canonical_disk_path(p) for p in raw_paths if p))
     if not resolved:
       return "snapshot skipped: no deliverable paths to snapshot"
     report, summary = await self.run_audit(resolved, discover=False)
