@@ -781,58 +781,47 @@ def audit_ifc(path, label):
                         add_warning(label, "IFC_MISSING_PROJECT", "IFC model has no IfcProject entity")
                 except Exception:
                     pass
-            # 1) EXPRESS schema & rule validation (matches PLE CAD/BIM graders)
+            # 1) IFC schema validation (express_rules=False avoids hidden _pytest dep & 0 FP on reference models)
             try:
                 import ifcopenshell.validate as _ifc_validate
-                run_express = info["entities"] <= 2000
-                v_logger = _ifc_validate.json_logger()
-                _ifc_validate.validate(model, v_logger, express_rules=run_express)
-                v_errs = []
-                v_warns = []
-                v_rule_warns = []
-                for st in getattr(v_logger, "statements", None) or ():
-                    if not isinstance(st, dict):
-                        v_errs.append(str(st)[:160])
-                        continue
-                    st_type = str(st.get("type") or "schema").lower()
-                    lvl = str(st.get("level") or "error").lower()
-                    msg = str(st.get("message") or "").replace("\n", " ").strip()[:160]
-                    attr = str(st.get("attribute") or "")[:80]
-                    inst = str(st.get("instance") or "")[:80]
-                    entry = f"{attr}: {msg}" if attr else msg
-                    if inst:
-                        entry = f"{entry} ({inst})"
-                    if lvl == "warning":
-                        v_warns.append(entry)
-                    elif st_type.endswith("_rule"):
-                        v_rule_warns.append(entry)
-                    else:
-                        v_errs.append(entry)
-                info["schema_errors"] = len(v_errs)
-                if v_rule_warns:
-                    info["express_rule_warnings"] = len(v_rule_warns)
-                if v_errs:
-                    add_defect(
-                        label,
-                        "IFC_SCHEMA_VIOLATION",
-                        f"{len(v_errs)} schema/EXPRESS violation(s), first: {'; '.join(v_errs[:5])}",
-                    )
-                if v_rule_warns:
-                    add_warning(
-                        label,
-                        "IFC_EXPRESS_RULE_WARNING",
-                        f"{len(v_rule_warns)} EXPRESS rule warning(s), first: {'; '.join(v_rule_warns[:3])}",
-                    )
-                if v_warns:
-                    add_warning(
-                        label,
-                        "IFC_SCHEMA_WARNING",
-                        f"{len(v_warns)} schema warning(s), first: {'; '.join(v_warns[:3])}",
-                    )
             except ImportError:
-                pass
-            except Exception as v_exc:
-                add_warning(label, "IFC_VALIDATE_ERROR", f"ifcopenshell.validate failed: {str(v_exc)[:160]}")
+                _ifc_validate = None
+            if _ifc_validate is not None:
+                try:
+                    v_logger = _ifc_validate.json_logger()
+                    _ifc_validate.validate(model, v_logger, express_rules=False)
+                    v_errs = []
+                    v_warns = []
+                    for st in getattr(v_logger, "statements", None) or ():
+                        if not isinstance(st, dict):
+                            v_errs.append(str(st)[:160])
+                            continue
+                        lvl = str(st.get("level") or "error").lower()
+                        msg = str(st.get("message") or "").replace("\n", " ").strip()[:160]
+                        attr = str(st.get("attribute") or "")[:80]
+                        inst = str(st.get("instance") or "")[:80]
+                        entry = f"{attr}: {msg}" if attr else msg
+                        if inst:
+                            entry = f"{entry} ({inst})"
+                        if lvl == "warning":
+                            v_warns.append(entry)
+                        else:
+                            v_errs.append(entry)
+                    info["schema_errors"] = len(v_errs)
+                    if v_errs:
+                        add_defect(
+                            label,
+                            "IFC_SCHEMA_VIOLATION",
+                            f"{len(v_errs)} schema violation(s), first: {'; '.join(v_errs[:5])}",
+                        )
+                    if v_warns:
+                        add_warning(
+                            label,
+                            "IFC_SCHEMA_WARNING",
+                            f"{len(v_warns)} schema warning(s), first: {'; '.join(v_warns[:3])}",
+                        )
+                except Exception as v_exc:
+                    add_warning(label, "IFC_VALIDATE_ERROR", f"ifcopenshell.validate failed: {str(v_exc)[:160]}")
             # 2) Bounded 3D Body geometry tessellation check
             try:
                 import ifcopenshell.geom as _ifc_geom
@@ -1374,55 +1363,44 @@ def audit_ifc_bytes_locally(data: bytes, label: str) -> dict[str, Any]:
 
     try:
       import ifcopenshell.validate as _ifc_validate  # pylint: disable=import-outside-toplevel
-      run_express = details["entities"] <= 2000
-      v_logger = _ifc_validate.json_logger()
-      _ifc_validate.validate(model, v_logger, express_rules=run_express)
-      v_errs: list[str] = []
-      v_warns: list[str] = []
-      v_rule_warns: list[str] = []
-      for st in getattr(v_logger, "statements", None) or ():
-        if not isinstance(st, dict):
-          v_errs.append(str(st)[:160])
-          continue
-        st_type = str(st.get("type") or "schema").lower()
-        lvl = str(st.get("level") or "error").lower()
-        msg = str(st.get("message") or "").replace("\n", " ").strip()[:160]
-        attr = str(st.get("attribute") or "")[:80]
-        inst = str(st.get("instance") or "")[:80]
-        entry = f"{attr}: {msg}" if attr else msg
-        if inst:
-          entry = f"{entry} ({inst})"
-        if lvl == "warning":
-          v_warns.append(entry)
-        elif st_type.endswith("_rule"):
-          v_rule_warns.append(entry)
-        else:
-          v_errs.append(entry)
-      details["schema_errors"] = len(v_errs)
-      if v_rule_warns:
-        details["express_rule_warnings"] = len(v_rule_warns)
-      if v_errs:
-        _add_defect(
-            label,
-            "IFC_SCHEMA_VIOLATION",
-            f"{len(v_errs)} schema/EXPRESS violation(s), first: {'; '.join(v_errs[:5])}",
-        )
-      if v_rule_warns:
-        _add_warning(
-            label,
-            "IFC_EXPRESS_RULE_WARNING",
-            f"{len(v_rule_warns)} EXPRESS rule warning(s), first: {'; '.join(v_rule_warns[:3])}",
-        )
-      if v_warns:
-        _add_warning(
-            label,
-            "IFC_SCHEMA_WARNING",
-            f"{len(v_warns)} schema warning(s), first: {'; '.join(v_warns[:3])}",
-        )
     except ImportError:
-      pass
-    except Exception as v_exc:  # pylint: disable=broad-exception-caught
-      _add_warning(label, "IFC_VALIDATE_ERROR", f"ifcopenshell.validate failed: {str(v_exc)[:160]}")
+      _ifc_validate = None
+    if _ifc_validate is not None:
+      try:
+        v_logger = _ifc_validate.json_logger()
+        _ifc_validate.validate(model, v_logger, express_rules=False)
+        v_errs: list[str] = []
+        v_warns: list[str] = []
+        for st in getattr(v_logger, "statements", None) or ():
+          if not isinstance(st, dict):
+            v_errs.append(str(st)[:160])
+            continue
+          lvl = str(st.get("level") or "error").lower()
+          msg = str(st.get("message") or "").replace("\n", " ").strip()[:160]
+          attr = str(st.get("attribute") or "")[:80]
+          inst = str(st.get("instance") or "")[:80]
+          entry = f"{attr}: {msg}" if attr else msg
+          if inst:
+            entry = f"{entry} ({inst})"
+          if lvl == "warning":
+            v_warns.append(entry)
+          else:
+            v_errs.append(entry)
+        details["schema_errors"] = len(v_errs)
+        if v_errs:
+          _add_defect(
+              label,
+              "IFC_SCHEMA_VIOLATION",
+              f"{len(v_errs)} schema violation(s), first: {'; '.join(v_errs[:5])}",
+          )
+        if v_warns:
+          _add_warning(
+              label,
+              "IFC_SCHEMA_WARNING",
+              f"{len(v_warns)} schema warning(s), first: {'; '.join(v_warns[:3])}",
+          )
+      except Exception as v_exc:  # pylint: disable=broad-exception-caught
+        _add_warning(label, "IFC_VALIDATE_ERROR", f"ifcopenshell.validate failed: {str(v_exc)[:160]}")
 
     try:
       import ifcopenshell.geom as _ifc_geom  # pylint: disable=import-outside-toplevel
