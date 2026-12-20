@@ -122,7 +122,7 @@ class Config:
     if (
         self.adaptive_effort
         and self.supports_reasoning_effort
-        and role in ("wrap_up", "blind_spec")
+        and role == "blind_spec"
     ):
       return "medium"
     if self.reasoning_effort == "default":

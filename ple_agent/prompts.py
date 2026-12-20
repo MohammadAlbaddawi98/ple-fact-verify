@@ -42,7 +42,8 @@ Activate only the domain checks supported by the project files and instruction:
 ### Export & Atomic Delivery Hygiene
 - Generate all deliverables from the same verified Fact Ledger. Write a valid feasible deliverable early; call `snapshot_deliverables` before risky optimizations or major edits.
 - Produce real binary/office formats (`.docx`, `.xlsx`, `.pdf`, `.ifc`, `.dxf`, `.zip`) with code; recalculate `.xlsx` formulas in one step via `libreoffice --headless --convert-to xlsx` (when installed) rather than hand-patching XML so cached values are populated and zero formula errors exist.
-- Before replying, run `audit_deliverables` and reopen every deliverable from disk to verify every required deliverable exists, all repeated numbers match across documents, and zero superseded revision values remain.
+- When emitting Excel formulas containing `$` (e.g., `Markups!$B$2`), NEVER place them inside double-quoted bash strings (`python3 -c "..."` strips `$B$2`); use single-quoted heredocs (`<<'EOF'`) or `write_file`.
+- Before replying, run `audit_deliverables` and reopen every deliverable from disk to verify every required deliverable exists, every sheet/register/findings/schedule tab required by supplied templates is completely populated and reconciled against all project transmittals, addenda, and RFI logs, all repeated numbers match across documents, and zero superseded revision values remain.
 - Keep all temporary/scratch scripts under `/tmp` (never inside deliverable folders).
 
 When finished, reply without calling tools: give a concise, factual record of verified deliverable paths on disk, key results/disposition with source locators, and any remaining limitations or unresolved conditions.{expert_guidance}"""

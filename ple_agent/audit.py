@@ -307,6 +307,7 @@ def audit_xlsx(path, label):
         "blank_if_formulas": 0,
         "error_cells": [],
         "external_link_cells": [],
+        "broken_ref_cells": [],
         "hidden_rows": 0,
         "hidden_cols": 0,
     }
@@ -363,6 +364,9 @@ def audit_xlsx(path, label):
                         info["formula_cells"] += 1
                         if re.search(r"\[\d+\]|file:///|https?://", formula_text, re.I):
                             info["external_link_cells"].append(f"{coord}={formula_text[:60]}")
+                        unquoted_f = re.sub(r'"[^"]*"', '""', formula_text)
+                        if re.search(r"!(?:[/*+\-)=,]|$)", unquoted_f):
+                            info["broken_ref_cells"].append(f"{coord}={formula_text[:60]}")
                         if vv is None:
                             if '""' in formula_text:
                                 info["blank_if_formulas"] += 1
@@ -462,6 +466,12 @@ def audit_xlsx(path, label):
             label,
             "XLSX_EXTERNAL_LINK",
             f"External workbook reference(s) in formula(s): {info['external_link_cells'][:8]}",
+        )
+    if info["broken_ref_cells"]:
+        add_defect(
+            label,
+            "XLSX_BROKEN_FORMULA_REF",
+            f"Syntactically corrupted/bash-expanded sheet reference(s) in formula(s): {info['broken_ref_cells'][:8]}",
         )
     if info["error_cells"]:
         add_defect(label, "XLSX_FORMULA_ERROR", f"Spreadsheet error values: {info['error_cells'][:8]}")

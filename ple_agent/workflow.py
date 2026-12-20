@@ -796,7 +796,7 @@ class WorkflowRunner:
       reply = await self.client.complete(
           messages,
           tools,
-          tool_choice="none",
+          tool_choice="auto",
           reserve_sec=wrap_reserve,
           role="wrap_up" if role != "verifier" else "verifier",
           head="" if update_final else None,
