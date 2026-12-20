@@ -621,15 +621,88 @@ def audit_docx(path, label):
     check_placeholders(label, text)
     return info
 
+def check_json_graph_refs(obj, label, defect_cb, depth=0):
+    if depth > 4:
+        return
+    NODE_KEYS = ("nodes", "vertices", "elements", "components")
+    EDGE_KEYS = ("edges", "links", "connections")
+    ID_KEYS = ("id", "name", "key", "node_id")
+    PAIR_KEYS = (
+        ("u", "v"),
+        ("from", "to"),
+        ("source", "target"),
+        ("src", "dst"),
+        ("start", "end"),
+        ("node_a", "node_b"),
+        ("a", "b"),
+    )
+    if isinstance(obj, dict):
+        node_coll = next((obj[k] for k in NODE_KEYS if k in obj and isinstance(obj[k], (list, dict))), None)
+        edge_coll = next((obj[k] for k in EDGE_KEYS if k in obj and isinstance(obj[k], list)), None)
+        if node_coll is not None and edge_coll is not None:
+            node_ids = set()
+            if isinstance(node_coll, dict):
+                for nk in list(node_coll.keys())[:500]:
+                    if isinstance(nk, str) and nk.strip():
+                        node_ids.add(nk.strip())
+            else:
+                for item in node_coll[:500]:
+                    if isinstance(item, str) and item.strip():
+                        node_ids.add(item.strip())
+                    elif isinstance(item, dict):
+                        for idk in ID_KEYS:
+                            val = item.get(idk)
+                            if isinstance(val, str) and val.strip():
+                                node_ids.add(val.strip())
+                                break
+            if node_ids:
+                dangling = []
+                for edge in edge_coll[:500]:
+                    endpoints = []
+                    if isinstance(edge, (list, tuple)) and len(edge) == 2:
+                        endpoints.extend(edge)
+                    elif isinstance(edge, dict):
+                        eps = edge.get("endpoints")
+                        if isinstance(eps, (list, tuple)):
+                            endpoints.extend(eps[:10])
+                        for ka, kb in PAIR_KEYS:
+                            if ka in edge:
+                                endpoints.append(edge.get(ka))
+                            if kb in edge:
+                                endpoints.append(edge.get(kb))
+                    for ep in endpoints:
+                        if isinstance(ep, str) and ep.strip() and ep.strip() not in node_ids:
+                            ep_s = ep.strip()
+                            if ep_s not in dangling:
+                                dangling.append(ep_s)
+                                if len(dangling) >= 8:
+                                    break
+                    if len(dangling) >= 8:
+                        break
+                if dangling:
+                    defect_cb(
+                        label,
+                        "JSON_GRAPH_DANGLING_REF",
+                        f"Graph edge endpoint(s) not declared in nodes: {dangling[:8]}",
+                    )
+        for v in list(obj.values())[:100]:
+            if isinstance(v, (dict, list)):
+                check_json_graph_refs(v, label, defect_cb, depth + 1)
+    elif isinstance(obj, list):
+        for item in obj[:50]:
+            if isinstance(item, (dict, list)):
+                check_json_graph_refs(item, label, defect_cb, depth + 1)
+
 def audit_json(path, label):
     try:
         with open(path, "r", encoding="utf-8") as fh:
             raw = fh.read()
         def bad_const(c):
             raise ValueError(f"non-standard JSON constant {c}")
-        json.loads(raw, parse_constant=bad_const)
+        parsed = json.loads(raw, parse_constant=bad_const)
         extracted_texts[label] = raw[:200000]
         check_placeholders(label, raw)
+        check_json_graph_refs(parsed, label, add_defect)
         return {"valid": True}
     except Exception as exc:
         add_defect(label, "INVALID_JSON", f"JSON parse error: {exc}")
@@ -814,6 +887,21 @@ def audit_ifc(path, label):
                 pass
             except Exception as g_top_exc:
                 add_warning(label, "IFC_GEOM_CHECK_ERROR", f"ifcopenshell.geom check failed: {str(g_top_exc)[:160]}")
+            # 3) Check JSON graph/network payloads embedded in IfcPropertySingleValue
+            try:
+                for psv in model.by_type("IfcPropertySingleValue")[:500]:
+                    nv = getattr(psv, "NominalValue", None)
+                    wv = getattr(nv, "wrappedValue", None)
+                    if isinstance(wv, str) and len(wv) <= 500000:
+                        ws = wv.strip()
+                        if ws.startswith("{") and ws.endswith("}"):
+                            try:
+                                parsed_prop = json.loads(ws)
+                            except ValueError:
+                                continue
+                            check_json_graph_refs(parsed_prop, label, add_defect)
+            except Exception:
+                pass
     except ImportError:
         info["needs_host_ifc_audit"] = True
         info["note"] = "ifcopenshell not installed in task container; deferring to harness IFC auditor"
@@ -1143,6 +1231,80 @@ print(json.dumps(report))
 """
 
 
+def check_json_graph_refs(obj: Any, label: str, defect_cb: Any, depth: int = 0) -> None:
+  """Flags dangling graph/network edge endpoints not declared in the node collection."""
+  if depth > 4:
+    return
+  node_keys = ("nodes", "vertices", "elements", "components")
+  edge_keys = ("edges", "links", "connections")
+  id_keys = ("id", "name", "key", "node_id")
+  pair_keys = (
+      ("u", "v"),
+      ("from", "to"),
+      ("source", "target"),
+      ("src", "dst"),
+      ("start", "end"),
+      ("node_a", "node_b"),
+      ("a", "b"),
+  )
+  if isinstance(obj, dict):
+    node_coll = next((obj[k] for k in node_keys if k in obj and isinstance(obj[k], (list, dict))), None)
+    edge_coll = next((obj[k] for k in edge_keys if k in obj and isinstance(obj[k], list)), None)
+    if node_coll is not None and edge_coll is not None:
+      node_ids: set[str] = set()
+      if isinstance(node_coll, dict):
+        for nk in list(node_coll.keys())[:500]:
+          if isinstance(nk, str) and nk.strip():
+            node_ids.add(nk.strip())
+      else:
+        for item in node_coll[:500]:
+          if isinstance(item, str) and item.strip():
+            node_ids.add(item.strip())
+          elif isinstance(item, dict):
+            for idk in id_keys:
+              val = item.get(idk)
+              if isinstance(val, str) and val.strip():
+                node_ids.add(val.strip())
+                break
+      if node_ids:
+        dangling: list[str] = []
+        for edge in edge_coll[:500]:
+          endpoints: list[Any] = []
+          if isinstance(edge, (list, tuple)) and len(edge) == 2:
+            endpoints.extend(edge)
+          elif isinstance(edge, dict):
+            eps = edge.get("endpoints")
+            if isinstance(eps, (list, tuple)):
+              endpoints.extend(eps[:10])
+            for ka, kb in pair_keys:
+              if ka in edge:
+                endpoints.append(edge.get(ka))
+              if kb in edge:
+                endpoints.append(edge.get(kb))
+          for ep in endpoints:
+            if isinstance(ep, str) and ep.strip() and ep.strip() not in node_ids:
+              ep_s = ep.strip()
+              if ep_s not in dangling:
+                dangling.append(ep_s)
+                if len(dangling) >= 8:
+                  break
+          if len(dangling) >= 8:
+            break
+        if dangling:
+          defect_cb(
+              label,
+              "JSON_GRAPH_DANGLING_REF",
+              f"Graph edge endpoint(s) not declared in nodes: {dangling[:8]}",
+          )
+    for v in list(obj.values())[:100]:
+      if isinstance(v, (dict, list)):
+        check_json_graph_refs(v, label, defect_cb, depth + 1)
+  elif isinstance(obj, list):
+    for item in obj[:50]:
+      if isinstance(item, (dict, list)):
+        check_json_graph_refs(item, label, defect_cb, depth + 1)
+
+
 def audit_ifc_bytes_locally(data: bytes, label: str) -> dict[str, Any]:
   """Runs host-side ifcopenshell EXPRESS schema + 3D Body tessellation audit.
 
@@ -1315,6 +1477,21 @@ def audit_ifc_bytes_locally(data: bytes, label: str) -> dict[str, Any]:
       pass
     except Exception as g_top_exc:  # pylint: disable=broad-exception-caught
       _add_warning(label, "IFC_GEOM_CHECK_ERROR", f"ifcopenshell.geom check failed: {str(g_top_exc)[:160]}")
+
+    try:
+      for psv in model.by_type("IfcPropertySingleValue")[:500]:
+        nv = getattr(psv, "NominalValue", None)
+        wv = getattr(nv, "wrappedValue", None)
+        if isinstance(wv, str) and len(wv) <= 500_000:
+          ws = wv.strip()
+          if ws.startswith("{") and ws.endswith("}"):
+            try:
+              parsed_prop = json.loads(ws)
+            except ValueError:
+              continue
+            check_json_graph_refs(parsed_prop, label, _add_defect)
+    except Exception:  # pylint: disable=broad-exception-caught
+      pass
   finally:
     if tmp_path:
       try:
