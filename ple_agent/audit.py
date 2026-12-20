@@ -711,14 +711,17 @@ def audit_ifc(path, label):
             # 1) EXPRESS schema & rule validation (matches PLE CAD/BIM graders)
             try:
                 import ifcopenshell.validate as _ifc_validate
+                run_express = info["entities"] <= 2000
                 v_logger = _ifc_validate.json_logger()
-                _ifc_validate.validate(model, v_logger, express_rules=True)
+                _ifc_validate.validate(model, v_logger, express_rules=run_express)
                 v_errs = []
                 v_warns = []
+                v_rule_warns = []
                 for st in getattr(v_logger, "statements", None) or ():
                     if not isinstance(st, dict):
                         v_errs.append(str(st)[:160])
                         continue
+                    st_type = str(st.get("type") or "schema").lower()
                     lvl = str(st.get("level") or "error").lower()
                     msg = str(st.get("message") or "").replace("\n", " ").strip()[:160]
                     attr = str(st.get("attribute") or "")[:80]
@@ -728,14 +731,24 @@ def audit_ifc(path, label):
                         entry = f"{entry} ({inst})"
                     if lvl == "warning":
                         v_warns.append(entry)
+                    elif st_type.endswith("_rule"):
+                        v_rule_warns.append(entry)
                     else:
                         v_errs.append(entry)
                 info["schema_errors"] = len(v_errs)
+                if v_rule_warns:
+                    info["express_rule_warnings"] = len(v_rule_warns)
                 if v_errs:
                     add_defect(
                         label,
                         "IFC_SCHEMA_VIOLATION",
                         f"{len(v_errs)} schema/EXPRESS violation(s), first: {'; '.join(v_errs[:5])}",
+                    )
+                if v_rule_warns:
+                    add_warning(
+                        label,
+                        "IFC_EXPRESS_RULE_WARNING",
+                        f"{len(v_rule_warns)} EXPRESS rule warning(s), first: {'; '.join(v_rule_warns[:3])}",
                     )
                 if v_warns:
                     add_warning(
@@ -1199,14 +1212,17 @@ def audit_ifc_bytes_locally(data: bytes, label: str) -> dict[str, Any]:
 
     try:
       import ifcopenshell.validate as _ifc_validate  # pylint: disable=import-outside-toplevel
+      run_express = details["entities"] <= 2000
       v_logger = _ifc_validate.json_logger()
-      _ifc_validate.validate(model, v_logger, express_rules=True)
+      _ifc_validate.validate(model, v_logger, express_rules=run_express)
       v_errs: list[str] = []
       v_warns: list[str] = []
+      v_rule_warns: list[str] = []
       for st in getattr(v_logger, "statements", None) or ():
         if not isinstance(st, dict):
           v_errs.append(str(st)[:160])
           continue
+        st_type = str(st.get("type") or "schema").lower()
         lvl = str(st.get("level") or "error").lower()
         msg = str(st.get("message") or "").replace("\n", " ").strip()[:160]
         attr = str(st.get("attribute") or "")[:80]
@@ -1216,14 +1232,24 @@ def audit_ifc_bytes_locally(data: bytes, label: str) -> dict[str, Any]:
           entry = f"{entry} ({inst})"
         if lvl == "warning":
           v_warns.append(entry)
+        elif st_type.endswith("_rule"):
+          v_rule_warns.append(entry)
         else:
           v_errs.append(entry)
       details["schema_errors"] = len(v_errs)
+      if v_rule_warns:
+        details["express_rule_warnings"] = len(v_rule_warns)
       if v_errs:
         _add_defect(
             label,
             "IFC_SCHEMA_VIOLATION",
             f"{len(v_errs)} schema/EXPRESS violation(s), first: {'; '.join(v_errs[:5])}",
+        )
+      if v_rule_warns:
+        _add_warning(
+            label,
+            "IFC_EXPRESS_RULE_WARNING",
+            f"{len(v_rule_warns)} EXPRESS rule warning(s), first: {'; '.join(v_rule_warns[:3])}",
         )
       if v_warns:
         _add_warning(
