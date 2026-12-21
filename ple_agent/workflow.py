@@ -282,7 +282,9 @@ class WorkflowRunner:
     preflight = await self.tools.run_preflight()
     if self.config.discipline_experts:
       self.active_experts = experts.detect_active_experts(
-          self.session.instruction, preflight
+          self.session.instruction,
+          preflight,
+          has_mcp=bool(mcp_section or self.session.mcp_servers),
       )
       self.state.active_experts = list(self.active_experts)
       await self.session.log(

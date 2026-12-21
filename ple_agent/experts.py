@@ -110,8 +110,11 @@ _SOLVER_TIPS: dict[str, str] = {
         "reopened IFC/DXF via `engineering_check(cad_clearance_continuity)`."
     ),
     "review_mcp": (
-        "- Review/MCP: verify chronology, revision authority (issued vs draft), "
-        "decision-flipping facts, and MCP state without duplicates."
+        "- Review/MCP: inspect MCP apps (mail, calendar, notes/wiki, trackers) — "
+        "never rely only on /filesystem. Cross-check summary report claims against "
+        "raw primary logs/drawings/sheets & flag mismatches. State explicitly when "
+        "no authorizing record exists, never fabricate missing inputs, and cover "
+        "cost-basis (overhead/contingency) and non-conforming parameters."
     ),
 }
 
@@ -137,8 +140,10 @@ _VERIFIER_TIPS: dict[str, str] = {
         "continuity via `engineering_check(cad_clearance_continuity)`."
     ),
     "review_mcp": (
-        "- Review/MCP: verify chronology, supersession, source locators, and "
-        "confirm no unheld credentials/approvals are claimed."
+        "- Review/MCP: confirm MCP correspondence/records were checked, summary "
+        "claims match raw primary logs/drawings/sheets, missing authorizations are "
+        "stated explicitly (never assumed), no missing inputs were fabricated, and "
+        "cost-basis (overhead/contingency) + non-conformances are addressed."
     ),
 }
 
@@ -273,9 +278,12 @@ _UNIT_TABLE: dict[str, tuple[str, float]] = {
 
 
 def detect_active_experts(
-    instruction: str, preflight_summary: str = ""
+    instruction: str,
+    preflight_summary: str = "",
+    *,
+    has_mcp: bool = False,
 ) -> list[str]:
-  """Routes general engineering terminology to active discipline expert lenses."""
+  """Routes general engineering terminology (and live MCP presence) to active expert lenses."""
   combined = f"{instruction or ''}"
   if preflight_summary:
     # Inspect only general file extension tokens in preflight summary.
@@ -286,6 +294,8 @@ def detect_active_experts(
   for name, pattern in _EXPERT_PATTERNS:
     if pattern.search(combined):
       active.append(name)
+  if has_mcp and "review_mcp" not in active:
+    active.append("review_mcp")
   return active or ["general"]
 
 
