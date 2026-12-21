@@ -853,62 +853,36 @@ def audit_xml(path, label):
         add_defect(label, "INVALID_XML", f"XML parse error: {exc}")
         return {"valid": False}
 
-def _seg_to_aabb_dist_2d(x1, y1, x2, y2, bx0, by0, bx1, by1):
+def _butt_strip_intersects_aabb_2d(x1, y1, x2, y2, half_w, bx0, by0, bx1, by1, eps=0.05):
+    dx = x2 - x1
+    dy = y2 - y1
+    length = math.hypot(dx, dy)
+    if length < 1e-9:
+        return False
     if bx0 > bx1:
         bx0, bx1 = bx1, bx0
     if by0 > by1:
         by0, by1 = by1, by0
-    def pt_aabb(px, py):
-        dx = max(bx0 - px, 0.0, px - bx1)
-        dy = max(by0 - py, 0.0, py - by1)
-        return math.hypot(dx, dy)
-    d1 = pt_aabb(x1, y1)
-    if d1 == 0.0:
-        return 0.0
-    d2 = pt_aabb(x2, y2)
-    if d2 == 0.0:
-        return 0.0
-    dx = x2 - x1
-    dy = y2 - y1
-    t0, t1 = 0.0, 1.0
-    for p, q in ((-dx, x1 - bx0), (dx, bx1 - x1), (-dy, y1 - by0), (dy, by1 - y1)):
-        if p == 0.0:
-            if q < 0.0:
-                t0 = 1.0
-                t1 = 0.0
-                break
-        else:
-            r = q / p
-            if p < 0.0:
-                if r > t1:
-                    t0 = 1.0
-                    t1 = 0.0
-                    break
-                if r > t0:
-                    t0 = r
-            else:
-                if r < t0:
-                    t0 = 1.0
-                    t1 = 0.0
-                    break
-                if r < t1:
-                    t1 = r
-    if t0 <= t1:
-        return 0.0
-    l2 = dx * dx + dy * dy
-    def pt_seg(px, py):
-        if l2 == 0.0:
-            return math.hypot(px - x1, py - y1)
-        t = max(0.0, min(1.0, ((px - x1) * dx + (py - y1) * dy) / l2))
-        return math.hypot(px - (x1 + t * dx), py - (y1 + t * dy))
-    return min(
-        d1,
-        d2,
-        pt_seg(bx0, by0),
-        pt_seg(bx0, by1),
-        pt_seg(bx1, by0),
-        pt_seg(bx1, by1),
+    if (bx1 - bx0) > 2.0 * eps and (by1 - by0) > 2.0 * eps:
+        sx0, sy0, sx1, sy1 = bx0 + eps, by0 + eps, bx1 - eps, by1 - eps
+    else:
+        sx0, sy0, sx1, sy1 = bx0, by0, bx1, by1
+    ux, uy = dx / length, dy / length
+    nx, ny = -uy, ux
+    hw = max(0.0, half_w)
+    rc = (
+        (x1 + hw * nx, y1 + hw * ny),
+        (x1 - hw * nx, y1 - hw * ny),
+        (x2 + hw * nx, y2 + hw * ny),
+        (x2 - hw * nx, y2 - hw * ny),
     )
+    bc = ((sx0, sy0), (sx0, sy1), (sx1, sy0), (sx1, sy1))
+    for ax, ay in ((1.0, 0.0), (0.0, 1.0), (ux, uy), (nx, ny)):
+        rp = [px * ax + py * ay for px, py in rc]
+        bp = [px * ax + py * ay for px, py in bc]
+        if max(rp) <= min(bp) or max(bp) <= min(rp):
+            return False
+    return True
 
 def _check_ifc_network_building_clearances(parsed_prop, building_boxes, label, defect_cb, depth=0):
     if depth > 3 or not building_boxes:
@@ -955,15 +929,7 @@ def _check_ifc_network_building_clearances(parsed_prop, building_boxes, label, d
                         pair = (nid, bname)
                         if pair in seen_pairs:
                             continue
-                        hit = False
-                        if half_w > 0.05:
-                            if _seg_to_aabb_dist_2d(x1, y1, x2, y2, bx0, by0, bx1, by1) < (half_w - 0.05):
-                                hit = True
-                        else:
-                            if (bx1 - bx0) > 0.1 and (by1 - by0) > 0.1:
-                                if _seg_to_aabb_dist_2d(x1, y1, x2, y2, bx0 + 0.05, by0 + 0.05, bx1 - 0.05, by1 - 0.05) == 0.0:
-                                    hit = True
-                        if hit:
+                        if _butt_strip_intersects_aabb_2d(x1, y1, x2, y2, half_w, bx0, by0, bx1, by1):
                             seen_pairs.add(pair)
                             violations.append(f"{nid} crosses {bname}")
         if violations:
@@ -1561,73 +1527,50 @@ def check_json_graph_refs(obj: Any, label: str, defect_cb: Any, depth: int = 0) 
         check_json_graph_refs(item, label, defect_cb, depth + 1)
 
 
-def _seg_to_aabb_dist_2d(
+def _butt_strip_intersects_aabb_2d(
     x1: float,
     y1: float,
     x2: float,
     y2: float,
+    half_w: float,
     bx0: float,
     by0: float,
     bx1: float,
     by1: float,
-) -> float:
-  """Returns exact minimum 2D Euclidean distance between a segment and an axis-aligned box."""
+    eps: float = 0.05,
+) -> bool:
+  """Returns True if a butt-capped 2D corridor strip overlaps a building interior via SAT."""
   import math  # pylint: disable=import-outside-toplevel
 
+  dx = x2 - x1
+  dy = y2 - y1
+  length = math.hypot(dx, dy)
+  if length < 1e-9:
+    return False
   if bx0 > bx1:
     bx0, bx1 = bx1, bx0
   if by0 > by1:
     by0, by1 = by1, by0
-
-  def _pt_aabb(px: float, py: float) -> float:
-    return math.hypot(max(bx0 - px, 0.0, px - bx1), max(by0 - py, 0.0, py - by1))
-
-  d1 = _pt_aabb(x1, y1)
-  if d1 == 0.0:
-    return 0.0
-  d2 = _pt_aabb(x2, y2)
-  if d2 == 0.0:
-    return 0.0
-  dx = x2 - x1
-  dy = y2 - y1
-  t0, t1 = 0.0, 1.0
-  for p, q in ((-dx, x1 - bx0), (dx, bx1 - x1), (-dy, y1 - by0), (dy, by1 - y1)):
-    if p == 0.0:
-      if q < 0.0:
-        t0, t1 = 1.0, 0.0
-        break
-    else:
-      r = q / p
-      if p < 0.0:
-        if r > t1:
-          t0, t1 = 1.0, 0.0
-          break
-        if r > t0:
-          t0 = r
-      else:
-        if r < t0:
-          t0, t1 = 1.0, 0.0
-          break
-        if r < t1:
-          t1 = r
-  if t0 <= t1:
-    return 0.0
-  l2 = dx * dx + dy * dy
-
-  def _pt_seg(px: float, py: float) -> float:
-    if l2 == 0.0:
-      return math.hypot(px - x1, py - y1)
-    t = max(0.0, min(1.0, ((px - x1) * dx + (py - y1) * dy) / l2))
-    return math.hypot(px - (x1 + t * dx), py - (y1 + t * dy))
-
-  return min(
-      d1,
-      d2,
-      _pt_seg(bx0, by0),
-      _pt_seg(bx0, by1),
-      _pt_seg(bx1, by0),
-      _pt_seg(bx1, by1),
+  if (bx1 - bx0) > 2.0 * eps and (by1 - by0) > 2.0 * eps:
+    sx0, sy0, sx1, sy1 = bx0 + eps, by0 + eps, bx1 - eps, by1 - eps
+  else:
+    sx0, sy0, sx1, sy1 = bx0, by0, bx1, by1
+  ux, uy = dx / length, dy / length
+  nx, ny = -uy, ux
+  hw = max(0.0, half_w)
+  rc = (
+      (x1 + hw * nx, y1 + hw * ny),
+      (x1 - hw * nx, y1 - hw * ny),
+      (x2 + hw * nx, y2 + hw * ny),
+      (x2 - hw * nx, y2 - hw * ny),
   )
+  bc = ((sx0, sy0), (sx0, sy1), (sx1, sy0), (sx1, sy1))
+  for ax, ay in ((1.0, 0.0), (0.0, 1.0), (ux, uy), (nx, ny)):
+    rp = [px * ax + py * ay for px, py in rc]
+    bp = [px * ax + py * ay for px, py in bc]
+    if max(rp) <= min(bp) or max(bp) <= min(rp):
+      return False
+  return True
 
 
 def _check_ifc_network_building_clearances(
@@ -1699,16 +1642,7 @@ def _check_ifc_network_building_clearances(
             pair = (nid, bname)
             if pair in seen_pairs:
               continue
-            hit = False
-            if half_w > 0.05:
-              if _seg_to_aabb_dist_2d(x1, y1, x2, y2, bx0, by0, bx1, by1) < (half_w - 0.05):
-                hit = True
-            elif (bx1 - bx0) > 0.1 and (by1 - by0) > 0.1:
-              if _seg_to_aabb_dist_2d(
-                  x1, y1, x2, y2, bx0 + 0.05, by0 + 0.05, bx1 - 0.05, by1 - 0.05
-              ) == 0.0:
-                hit = True
-            if hit:
+            if _butt_strip_intersects_aabb_2d(x1, y1, x2, y2, half_w, bx0, by0, bx1, by1):
               seen_pairs.add(pair)
               violations.append(f"{nid} crosses {bname}")
     if violations:
