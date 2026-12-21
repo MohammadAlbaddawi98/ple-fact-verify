@@ -536,6 +536,40 @@ class ToolExecutor:
           if self.state.project_root
           else ""
       )
+      tmpl_raw = data.get("template_schemas")
+      self.state.template_schemas = (
+          {str(k).lower(): v for k, v in tmpl_raw.items() if isinstance(v, dict)}
+          if isinstance(tmpl_raw, dict)
+          else {}
+      )
+      tmpl_lines: list[str] = []
+      for bn, spec in list(self.state.template_schemas.items())[:6]:
+        sheets = spec.get("sheets") or {}
+        kind = "STRICT" if spec.get("strict") else "REF"
+        parts = []
+        for sname, hdrs in list(sheets.items())[:3]:
+          if isinstance(hdrs, list) and hdrs:
+            parts.append(f"{sname}: [{', '.join(str(h) for h in hdrs[:10])}]")
+        if parts:
+          tmpl_lines.append(f"  - {bn} ({kind}) -> {'; '.join(parts)}")
+      tmpl_section = (
+          "\n- Supplied Template Schemas (preserve exact sheet/column names; overwrite all example rows):\n"
+          + "\n".join(tmpl_lines)
+          if tmpl_lines
+          else ""
+      )
+      rev_sigs = [str(p) for p in (data.get("revision_signals") or [])[:10]]
+      rev_section = (
+          "\n- Revision / Addenda Signals:\n" + "\n".join(f"  - {p}" for p in rev_sigs)
+          if rev_sigs
+          else ""
+      )
+      stubs = [str(p) for p in (data.get("starter_stubs") or [])[:8]]
+      stub_section = (
+          "\n- Starter Stubs (overwrite/verify):\n" + "\n".join(f"  - {p}" for p in stubs)
+          if stubs
+          else ""
+      )
       summary = (
           f"Container Preflight Inventory (Python {data.get('python', '?')},"
           f" free_disk={data.get('free_disk_mb', '?')} MB):\n"
@@ -544,8 +578,9 @@ class ToolExecutor:
           f"{proj_line}"
           f"- Initial files under {self.session.workdir}"
           f" (and /filesystem if present):\n{entries_str}"
+          f"{tmpl_section}{rev_section}{stub_section}"
       )
-      self.state.preflight_summary = summary[:4500]
+      self.state.preflight_summary = summary[:5500]
       return self.state.preflight_summary
     except Exception as exc:  # pylint: disable=broad-exception-caught
       await self.session.log(f"preflight skipped: {exc}")
@@ -647,6 +682,7 @@ class ToolExecutor:
         active_facts=active,
         superseded=self.state.facts.superseded_entries(),
         stale_facts=stale,
+        template_schemas=self.state.template_schemas,
     )
     res = await self.session.exec(cmd, timeout_sec=60)
     parsed = audit.parse_audit_output(res.get("output") or "")

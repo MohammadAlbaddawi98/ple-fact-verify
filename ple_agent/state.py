@@ -561,6 +561,7 @@ class WorkspaceState:
     self.best_snapshot: SnapshotRecord | None = None
     self.last_audit: dict[str, Any] | None = None
     self.preflight_summary: str = ""
+    self.template_schemas: dict[str, dict[str, Any]] = {}
     self.active_experts: list[str] = []
     self.project_root: str = ""
     self.verifier_hard_defects: list[dict[str, Any]] = []

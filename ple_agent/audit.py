@@ -50,7 +50,7 @@ def _python_exec_cmd(script: str, payload_obj: dict[str, Any] | None = None, raw
 # Also captures baseline file fingerprints `(size, mtime_ns)` so newly created or
 # modified deliverables produced via `bash` scripts can be discovered automatically.
 _PREFLIGHT_PY = r"""
-import json, os, shutil, sys, time
+import csv, json, os, re, shutil, sys, time
 
 workdir = sys.argv[1] if len(sys.argv) > 1 else os.getcwd()
 out = {
@@ -62,9 +62,19 @@ out = {
     "python": sys.version.split()[0],
     "packages": {},
     "cli_tools": {},
+    "template_schemas": {},
+    "revision_signals": [],
+    "starter_stubs": [],
 }
 
 SKIP_DIRS = {"__pycache__", "node_modules", ".git", ".venv", "venv"}
+REV_SIGNAL_RE = re.compile(
+    r"(?:rev[\s_.-]?\d|rev[\s_.-]?[a-z]\b|addend|rfi\b|amend|draft|errata|supersede|bulletin|change[_-]?order)",
+    re.I,
+)
+TEMPLATE_FILE_RE = re.compile(r"template|register|schedule|matrix", re.I)
+STUB_EXTS = {".py", ".ifc", ".dxf", ".xlsx", ".docx", ".csv", ".json"}
+_tmpl_candidates = []
 
 roots = []
 seen_real = set()
@@ -92,6 +102,10 @@ for root in roots:
             if fn.startswith("."):
                 continue
             full = os.path.join(dirpath, fn)
+            full_norm = full.replace("\\", "/")
+            full_low = full_norm.lower()
+            bn_low = fn.lower()
+            ext = os.path.splitext(bn_low)[1]
             try:
                 st = os.lstat(full)
                 size = st.st_size
@@ -103,11 +117,85 @@ for root in roots:
                 out["file_fingerprints"][full] = [size, mtime_ns]
             else:
                 out["fingerprints_truncated"] = True
+            if len(out["revision_signals"]) < 20 and REV_SIGNAL_RE.search(bn_low):
+                out["revision_signals"].append(full_norm)
+            if (
+                len(out["starter_stubs"]) < 12
+                and ext in STUB_EXTS
+                and ("/submission/" in full_low or "/output/" in full_low)
+            ):
+                out["starter_stubs"].append(full_norm)
+            if (
+                ext in (".xlsx", ".csv")
+                and 0 < size <= 10 * 1024 * 1024
+            ):
+                is_strict = "/template/" in full_low or "/templates/" in full_low
+                if is_strict or TEMPLATE_FILE_RE.search(bn_low):
+                    _tmpl_candidates.append((0 if is_strict else 1, full, bn_low, ext, is_strict))
             if depth <= 3 and seen_entries < max_entries:
                 out["entries"].append(f"{full} ({size}B)")
                 seen_entries += 1
                 if seen_entries >= max_entries:
                     out["entries"].append("... (truncated at 80 entries)")
+
+# Extract compact template schemas (strict templates prioritized first, bounded to 8).
+_tmpl_candidates.sort(key=lambda t: (t[0], t[1]))
+_openpyxl_mod = None
+_openpyxl_tried = False
+for _prio, tpath, bn_low, ext, is_strict in _tmpl_candidates:
+    if len(out["template_schemas"]) >= 8 and bn_low not in out["template_schemas"]:
+        continue
+    existing = out["template_schemas"].get(bn_low)
+    if existing is not None and (existing.get("strict") or not is_strict):
+        continue
+    sheets = {}
+    example_rows = {}
+    try:
+        if ext == ".csv":
+            with open(tpath, "r", encoding="utf-8-sig", newline="", errors="replace") as fh:
+                rdr = csv.reader(fh)
+                r0 = next(rdr, None)
+                r1 = next(rdr, None)
+            if r0:
+                hdrs = [str(h or "").strip() for h in r0 if str(h or "").strip()]
+                if hdrs:
+                    sheets["_csv"] = hdrs[:30]
+                    if r1:
+                        example_rows["_csv"] = [str(c or "").strip()[:60] for c in r1[:12]]
+        elif ext == ".xlsx":
+            if not _openpyxl_tried:
+                _openpyxl_tried = True
+                try:
+                    import openpyxl as _openpyxl_mod
+                except Exception:
+                    _openpyxl_mod = None
+            if _openpyxl_mod is not None:
+                wb = _openpyxl_mod.load_workbook(tpath, read_only=True, data_only=True)
+                try:
+                    for sname in wb.sheetnames[:6]:
+                        ws = wb[sname]
+                        it = ws.iter_rows(values_only=True)
+                        r0 = next(it, None)
+                        r1 = next(it, None)
+                        if r0:
+                            hdrs = [str(h).strip() for h in r0 if h is not None and str(h).strip()]
+                            if hdrs:
+                                sheets[str(sname)] = hdrs[:30]
+                                if r1:
+                                    example_rows[str(sname)] = [
+                                        "" if c is None else str(c).strip()[:60] for c in r1[:12]
+                                    ]
+                finally:
+                    wb.close()
+    except Exception:
+        continue
+    if sheets:
+        out["template_schemas"][bn_low] = {
+            "path": tpath.replace("\\", "/"),
+            "strict": bool(is_strict),
+            "sheets": sheets,
+            "example_rows": example_rows,
+        }
 
 pkgs = [
     "numpy", "scipy", "pandas", "openpyxl", "xlrd", "docx", "pptx",
@@ -215,6 +303,17 @@ paths = payload.get("paths") or []
 active_facts = payload.get("active_facts") or []
 superseded = payload.get("superseded") or []
 stale_facts = payload.get("stale_facts") or []
+template_schemas = payload.get("template_schemas") or {}
+
+def _template_contract_for(label):
+    if not isinstance(template_schemas, dict) or not template_schemas:
+        return None
+    tail = str(label or "").rsplit("::", 1)[-1].replace("\\", "/")
+    bn = os.path.basename(tail).strip().lower()
+    spec = template_schemas.get(bn)
+    if isinstance(spec, dict) and spec.get("strict") is True and isinstance(spec.get("sheets"), dict):
+        return spec
+    return None
 
 MAX_FILE_BYTES = 95 * 1024 * 1024
 XLSX_ERRORS = frozenset({"#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!", "#NULL!"})
@@ -349,6 +448,7 @@ def audit_xlsx(path, label):
         add_defect(label, "CORRUPT_XLSX", f"Failed to reopen XLSX: {exc}")
         return info
     text_parts = []
+    sheet_headers_norm = {}
     scanned_cells = 0
     max_cells = 200000
     scan_capped = False
@@ -457,6 +557,9 @@ def audit_xlsx(path, label):
                         info["blank_register_columns"].append(
                             f"{name}!'{hdr}' ({blank}/{data_rows} data rows blank)"
                         )
+            sheet_headers_norm[str(name).strip().lower()] = {
+                h.strip().lower() for h in header_map.values() if h.strip()
+            }
     finally:
         for wb in (wb_f, wb_v):
             if wb is not None:
@@ -551,6 +654,31 @@ def audit_xlsx(path, label):
             "XLSX_REGISTER_BLANK_COLUMN",
             f"Register/schedule column(s) >=80% blank (check for shifted columns or omitted fields): {info['blank_register_columns'][:6]}",
         )
+    contract = _template_contract_for(label)
+    if contract is not None:
+        for req_sheet, req_hdrs in contract["sheets"].items():
+            if req_sheet == "_csv" or not isinstance(req_hdrs, list):
+                continue
+            rs_low = str(req_sheet).strip().lower()
+            if rs_low not in sheet_headers_norm:
+                add_defect(
+                    label,
+                    "XLSX_TEMPLATE_SCHEMA_MISMATCH",
+                    f"Missing required template sheet '{req_sheet}' (delivered: {[s['name'] for s in info['sheets']]})",
+                )
+            else:
+                got_hdrs = sheet_headers_norm[rs_low]
+                missing_hdrs = [
+                    str(h).strip()
+                    for h in req_hdrs
+                    if len(str(h).strip()) >= 2 and str(h).strip().lower() not in got_hdrs
+                ]
+                if missing_hdrs:
+                    add_defect(
+                        label,
+                        "XLSX_TEMPLATE_SCHEMA_MISMATCH",
+                        f"Sheet '{req_sheet}' is missing required template column(s): {missing_hdrs[:8]}",
+                    )
     joined = " ".join(text_parts)
     extracted_texts[label] = joined[:200000]
     check_placeholders(label, joined)
@@ -819,6 +947,20 @@ def audit_csv(path, label):
                         label,
                         "CSV_REGISTER_BLANK_COLUMN",
                         f"Register/schedule column(s) >=80% blank (check for shifted columns or omitted fields): {blank_cols[:6]}",
+                    )
+            contract = _template_contract_for(label)
+            if contract is not None and isinstance(contract["sheets"].get("_csv"), list):
+                got_csv_hdrs = {h.strip().lower() for h in headers.values() if h.strip()}
+                missing_csv = [
+                    str(h).strip()
+                    for h in contract["sheets"]["_csv"]
+                    if len(str(h).strip()) >= 2 and str(h).strip().lower() not in got_csv_hdrs
+                ]
+                if missing_csv:
+                    add_defect(
+                        label,
+                        "CSV_TEMPLATE_SCHEMA_MISMATCH",
+                        f"CSV is missing required template column(s): {missing_csv[:8]}",
                     )
         extracted_texts[label] = raw[:200000]
         check_placeholders(label, raw)
@@ -1914,6 +2056,7 @@ def build_audit_command(
     active_facts: list[dict[str, Any]] | None = None,
     superseded: list[dict[str, Any]] | None = None,
     stale_facts: list[dict[str, Any]] | None = None,
+    template_schemas: dict[str, Any] | None = None,
 ) -> str:
   """Returns a safe bash command executing the deterministic reopened-file auditor."""
   payload = {
@@ -1921,6 +2064,7 @@ def build_audit_command(
       "active_facts": active_facts or [],
       "superseded": superseded or [],
       "stale_facts": stale_facts or [],
+      "template_schemas": template_schemas or {},
   }
   return _python_exec_cmd(_AUDIT_PY, payload_obj=payload)
 

@@ -529,22 +529,31 @@ class WorkflowRunner:
       )
       pre_verify_paths = self._resolved_candidate_paths()
       pre_verify_hashes = await self.tools.compute_deliverable_hashes()
+      candidate_paths = self.state.candidate_deliverable_paths()
       review_prompt_parts = [f"## Task Instruction\n{self.session.instruction}"]
       if blind_spec:
         review_prompt_parts.append(
-            f"## Independent Blind Verification Spec\n{blind_spec}"
+            f"## Independent Blind Verification Contract\n{blind_spec}"
         )
       review_prompt_parts.append(f"## Deterministic Export Audit\n{audit_summary}")
       review_prompt_parts.append(
           "## Candidate Deliverable Paths\n"
           + (
-              "\n".join(f"- {p}" for p in self.state.candidate_deliverable_paths())
+              "\n".join(f"- {p}" for p in candidate_paths)
               or "(check workdir for deliverables)"
           )
       )
-      review_prompt_parts.append(
-          f"## Solver Closing Summary (verify independently; do not trust)\n{summary}"
-      )
+      if self.state.actions.calls:
+        review_prompt_parts.append(
+            "## Executed State-Mutating MCP Actions (verify via read-only tools;"
+            f" do not duplicate)\n{self.state.actions.render_compact()}"
+        )
+      # Truly blind verification: withhold solver prose whenever deliverable files
+      # exist on disk so the verifier cannot anchor on the solver's narrative.
+      if not candidate_paths:
+        review_prompt_parts.append(
+            f"## Solver Final Response (verify independently; do not trust)\n{summary}"
+        )
       verify_messages = [
           {
               "role": "system",

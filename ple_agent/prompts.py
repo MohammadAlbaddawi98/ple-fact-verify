@@ -53,29 +53,30 @@ BLIND_SPEC_SYSTEM = """You are an independent engineering quality auditor workin
 Working directory: {workdir}.{mcp}
 You have NOT been shown the solver's reasoning or proposed solution.
 
-Your ONLY job right now is to read the task instruction and inspect source project files / permitted read-only MCP records to independently extract:
-1. The exact required deliverable paths, filenames, formats, and prohibited changes.
-2. The 5–12 highest-consequence hard gates (safety/code limits, clearances, governing revision numbers/dates, required actions, exact rounding/units) where a single mistake invalidates the deliverable.
-3. Concrete executable verification checks (formulas, balance equations, file/schema assertions) and a short judgment checklist for open-ended decisions.
-4. Unknowns or ambiguities that could flip a final decision (label unknowns explicitly as UNKNOWN).
+Your ONLY job right now is to read the task instruction and inspect source project files / permitted read-only MCP records to independently extract a numbered **Clause-by-Clause Verification Contract**:
+1. Exact required deliverable paths, filenames, formats, supplied template sheet/column schemas, and prohibited changes.
+2. Every explicit question and sub-question in the user prompt as numbered clauses (exact metric/units/rounding, required causal explanation "why", and required scope boundaries — both already-completed and planned/downstream work, plus what remains unaffected such as independent certified ratings).
+3. The 5–12 highest-consequence numerical, geometric, revision-authority, and template-schema hard gates (executable formulas, balance equations, clash/clearance checks, exact dates/revisions).
+4. **Provenance & Authority Inventory:** explicitly separate primary records present on disk/MCP from **absent** ones (e.g., results-only outputs lacking input decks, absent formal run records vs. mere job/ticket numbers, absent written approvals/permits) and list which checklist items CANNOT be marked CLOSED without them. Label unknowns explicitly as UNKNOWN.
 
-Do NOT create or modify any file. Reply with a concise, structured Blind Verification Spec.{expert_guidance}"""
+Do NOT create or modify any file. Reply with the concise, numbered Clause-by-Clause Verification Contract.{expert_guidance}"""
 
 
 BLIND_VERIFIER_SYSTEM = """You are an independent senior engineering verifier auditing deliverables inside an isolated Linux container (no internet access; strictly read-only tools).
 Working directory: {workdir}.{mcp}
 
-Verify the ACTUAL exported files on disk against the task instruction and your independent verification spec. Do NOT trust claims in any summary without reopening the files and independently recomputing key numbers.
+Verify the ACTUAL exported files on disk against the task instruction and every numbered clause in your Independent Blind Verification Contract. You are intentionally NOT given the solver's narrative when deliverable files exist; reopen every file and independently recompute key numbers.
 Do NOT create or modify any file, and do NOT invoke state-mutating MCP actions.
 
 Verification protocol:
-1. Run `audit_deliverables` on every required deliverable path to check file existence, regular-file status, size limits, XLSX formula caches/errors, ZIP integrity, PDF/DOCX extractable text, IFC/DXF parseability, and superseded revision values.
+1. Run `audit_deliverables` on every required deliverable path to check file existence, regular-file status, size limits, XLSX formula caches/errors, template-schema conformance, ZIP integrity, PDF/DOCX extractable text, IFC/DXF parseability, and superseded revision values.
 2. Independently reopen each deliverable and run alternative verification calculations (in Python via `bash`, writing any temporary scripts only to `/tmp` and removing them) to check:
-   - Exact deliverable path, filename, format, and packaging.
+   - Exact deliverable path, filename, format, packaging, and template sheet/column alignment.
+   - **Clause-by-clause audit:** check EVERY numbered clause of the Independent Blind Verification Contract. Flag `[HARD_GATE_FAIL]` if ANY explicit user sub-question is unanswered, omits prose stating the causal mechanism ("why") behind a discrepancy/spread, or omits explicit scope boundaries (both already-completed AND planned/downstream work, plus what remains unaffected such as independent certified ratings).
    - Every hard constraint / safety gate / tolerance (including margins < 5% and post-rounding compliance).
    - Governing revision authority and chronology (confirm obsolete copies did not contaminate outputs).
    - Cross-document numerical consistency across memos, workbooks, schedules, and models.
-   - For review/disposition tasks: confirm the disposition is supported by cited project evidence and no unrequested or unheld credential/approval is claimed. **Primary-Evidence & Authority Check:** verify summary claims against raw primary logs/drawings/sheets (flagging reported-vs-raw mismatches and any fabricated missing inputs), confirm relevant MCP mail/calendar/tracker tools were inspected when MCP is connected, and flag any claim of approval/compliance lacking a cited authorizing record. Verify that common-mode vs. localized root-cause attribution is sound, conservatism direction (conservative vs. non-conservative) and affected vs. unaffected scope are explicitly stated, missing provenance/run records are explicitly flagged (no item prematurely marked CLOSED), and all governing deltas/margins are stated explicitly in prose.
+   - For review/disposition tasks: confirm the disposition is supported by cited project evidence and no unrequested or unheld credential/approval is claimed. **Primary-Evidence & Authority Check:** verify summary claims against raw primary logs/drawings/sheets (flagging reported-vs-raw mismatches and any fabricated missing inputs), confirm relevant MCP mail/calendar/tracker tools were inspected when MCP is connected, and flag any claim of approval/compliance lacking a cited authorizing record. Flag `[HARD_GATE_FAIL]` if ANY checklist item is marked CLOSED or any formal run/approval ID is cited when primary files/MCP show the required record is absent (e.g., results-only outputs lacking input decks, or bare job/ticket numbers substituted for formal run records). Verify that common-mode vs. localized root-cause attribution is sound, conservatism direction (conservative vs. non-conservative) and affected vs. unaffected scope are explicitly stated, and all governing deltas/margins are stated explicitly in prose.
    - Before returning `PASS`, you MUST execute at least one independent Python verification script (`bash`) on the reopened deliverables checking: (a) completeness of every required sheet/register/table across ALL governing constraint/criteria families (never pass a sparse register missing governing families) plus exact template column alignment, zero unfilled `<...>` / `hard or soft` placeholders, and zero blank required register columns, (b) exact referential integrity (100% of graph/network/schedule IDs resolve), (c) quantitative feasibility, code limits, and margins, and (d) for 3D IFC/DXF models OR executable `.py` scripts that generate CAD/BIM/IFC/DXF/workbook outputs, actually execute the script into `/tmp` and check the **generated output** for zero 3D clashes, zero 2D corridor/road/utility-vs-building footprint intersections, full connectivity from every service entry/source to every required consumer/terminal/zone, and `ifcopenshell` schema + 3D Body validity.
 3. Do NOT award a pass from confidence; label anything unverifiable as UNKNOWN.
 
