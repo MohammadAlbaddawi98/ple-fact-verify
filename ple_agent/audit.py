@@ -219,6 +219,19 @@ stale_facts = payload.get("stale_facts") or []
 MAX_FILE_BYTES = 95 * 1024 * 1024
 XLSX_ERRORS = frozenset({"#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!", "#NULL!"})
 PLACEHOLDER_RE = re.compile(r"\b(TBD|TODO|FIXME|XXX|PLACEHOLDER)\b|\[INSERT\b", re.I)
+TEMPLATE_ANGLE_RE = re.compile(
+    r"<\s*(?:what|the|your|insert|enter|specify|fill|document|clause|value|wall|item|unit|source|name|date|id|description|requirement|notes?|list|path|number|title|scope|type|status|summary|rationale)\b[^<>]{1,80}>",
+    re.I,
+)
+TEMPLATE_CHOICE_RE = re.compile(
+    r"^(?:hard\s+or\s+soft|yes\s+or\s+no|pass\s+or\s+fail|true\s+or\s+false|enter\s+value|insert\s+value)$",
+    re.I,
+)
+REGISTER_NAME_RE = re.compile(r"register|schedule|matrix|compliance|findings|constraint", re.I)
+OPTIONAL_COL_RE = re.compile(
+    r"note|remark|comment|exception|waiver|override|resolution|action|owner|status|flag|warning|misc|other|url|link",
+    re.I,
+)
 GENERIC_VALUES = frozenset({
     "yes", "no", "true", "false", "ok", "pass", "fail", "none", "null", "n/a", "na",
 })
@@ -317,6 +330,8 @@ def audit_xlsx(path, label):
         "error_cells": [],
         "external_link_cells": [],
         "broken_ref_cells": [],
+        "template_placeholders": [],
+        "blank_register_columns": [],
         "hidden_rows": 0,
         "hidden_cols": 0,
     }
@@ -346,6 +361,9 @@ def audit_xlsx(path, label):
             info["sheets"].append({"name": name, "rows": ws_f.max_row, "cols": ws_f.max_column, "hidden": hidden})
             if hidden:
                 add_warning(label, "HIDDEN_SHEET", f"Sheet '{name}' is hidden ({ws_f.sheet_state})")
+            header_map = {}
+            col_populated = {}
+            data_rows = 0
             for r_idx, (row_f, row_v) in enumerate(
                 itertools.zip_longest(
                     ws_f.iter_rows(values_only=True),
@@ -358,12 +376,26 @@ def audit_xlsx(path, label):
                     add_warning(label, "XLSX_SCAN_CAPPED", f"Cell scan capped at {max_cells} cells")
                     scan_capped = True
                     break
+                row_has_data = False
                 for c_idx, (vf, vv) in enumerate(
                     itertools.zip_longest(row_f or (), row_v or (), fillvalue=None),
                     1,
                 ):
                     scanned_cells += 1
                     coord = f"{name}!R{r_idx}C{c_idx}"
+                    eff = vv if vv is not None else vf
+                    eff_non_empty = eff is not None and str(eff).strip() != ""
+                    if r_idx == 1:
+                        if eff_non_empty:
+                            hdr_s = str(eff).strip()
+                            if len(hdr_s) >= 2:
+                                header_map[c_idx] = hdr_s
+                                col_populated[c_idx] = 0
+                    else:
+                        if eff_non_empty:
+                            row_has_data = True
+                            if c_idx in col_populated:
+                                col_populated[c_idx] += 1
                     formula_text = None
                     if isinstance(vf, str) and vf.startswith("="):
                         formula_text = vf
@@ -385,6 +417,10 @@ def audit_xlsx(path, label):
                     if isinstance(vv, str):
                         if vv.strip() in XLSX_ERRORS:
                             info["error_cells"].append(f"{coord}={vv.strip()}")
+                        if len(info["template_placeholders"]) < 10 and (
+                            TEMPLATE_ANGLE_RE.search(vv) or TEMPLATE_CHOICE_RE.fullmatch(vv.strip())
+                        ):
+                            info["template_placeholders"].append(f"{coord}={vv.strip()[:60]}")
                         text_parts.append(vv)
                     elif isinstance(vv, (int, float)):
                         if isinstance(vv, float) and (math.isnan(vv) or math.isinf(vv)):
@@ -396,12 +432,31 @@ def audit_xlsx(path, label):
                             if vf.strip() in XLSX_ERRORS and f"{coord}={vf.strip()}" not in info["error_cells"]:
                                 info["error_cells"].append(f"{coord}={vf.strip()}")
                             if vv is None:
+                                if len(info["template_placeholders"]) < 10 and (
+                                    TEMPLATE_ANGLE_RE.search(vf) or TEMPLATE_CHOICE_RE.fullmatch(vf.strip())
+                                ):
+                                    info["template_placeholders"].append(f"{coord}={vf.strip()[:60]}")
                                 text_parts.append(vf)
                         elif isinstance(vf, (int, float)) and vv is None:
                             if isinstance(vf, float) and (math.isnan(vf) or math.isinf(vf)):
                                 info["error_cells"].append(f"{coord}={vf}")
                             else:
                                 text_parts.append(str(vf))
+                if r_idx >= 2 and row_has_data:
+                    data_rows += 1
+            if (
+                REGISTER_NAME_RE.search(f"{label} {name}")
+                and data_rows >= 5
+                and len(header_map) >= 3
+            ):
+                for c_idx, hdr in header_map.items():
+                    if OPTIONAL_COL_RE.search(hdr):
+                        continue
+                    blank = data_rows - col_populated.get(c_idx, 0)
+                    if blank / data_rows >= 0.80:
+                        info["blank_register_columns"].append(
+                            f"{name}!'{hdr}' ({blank}/{data_rows} data rows blank)"
+                        )
     finally:
         for wb in (wb_f, wb_v):
             if wb is not None:
@@ -484,6 +539,18 @@ def audit_xlsx(path, label):
         )
     if info["error_cells"]:
         add_defect(label, "XLSX_FORMULA_ERROR", f"Spreadsheet error values: {info['error_cells'][:8]}")
+    if info["template_placeholders"]:
+        add_defect(
+            label,
+            "XLSX_TEMPLATE_PLACEHOLDER",
+            f"Unfilled template placeholder(s) remain: {info['template_placeholders'][:8]}",
+        )
+    if info["blank_register_columns"]:
+        add_defect(
+            label,
+            "XLSX_REGISTER_BLANK_COLUMN",
+            f"Register/schedule column(s) >=80% blank (check for shifted columns or omitted fields): {info['blank_register_columns'][:6]}",
+        )
     joined = " ".join(text_parts)
     extracted_texts[label] = joined[:200000]
     check_placeholders(label, joined)
@@ -715,6 +782,44 @@ def audit_csv(path, label):
         rows = list(csv.reader(raw.splitlines()))
         if not rows:
             add_defect(label, "EMPTY_CSV", "CSV has 0 rows")
+        else:
+            tmpl_hits = []
+            headers = {}
+            populated = {}
+            for c_idx, hval in enumerate(rows[0]):
+                hs = str(hval or "").strip()
+                if len(hs) >= 2:
+                    headers[c_idx] = hs
+                    populated[c_idx] = 0
+            data_rows = 0
+            for r_idx, row in enumerate(rows[1:], 2):
+                if any(str(cell or "").strip() != "" for cell in row):
+                    data_rows += 1
+                    for c_idx, cell in enumerate(row):
+                        cs = str(cell or "").strip()
+                        if cs:
+                            if c_idx in populated:
+                                populated[c_idx] += 1
+                            if len(tmpl_hits) < 10 and (
+                                TEMPLATE_ANGLE_RE.search(cs) or TEMPLATE_CHOICE_RE.fullmatch(cs)
+                            ):
+                                tmpl_hits.append(f"R{r_idx}C{c_idx + 1}={cs[:60]}")
+            if tmpl_hits:
+                add_defect(label, "CSV_TEMPLATE_PLACEHOLDER", f"Unfilled template placeholder(s) remain: {tmpl_hits[:8]}")
+            if REGISTER_NAME_RE.search(label) and data_rows >= 5 and len(headers) >= 3:
+                blank_cols = []
+                for c_idx, hdr in headers.items():
+                    if OPTIONAL_COL_RE.search(hdr):
+                        continue
+                    blank = data_rows - populated.get(c_idx, 0)
+                    if blank / data_rows >= 0.80:
+                        blank_cols.append(f"'{hdr}' ({blank}/{data_rows} data rows blank)")
+                if blank_cols:
+                    add_defect(
+                        label,
+                        "CSV_REGISTER_BLANK_COLUMN",
+                        f"Register/schedule column(s) >=80% blank (check for shifted columns or omitted fields): {blank_cols[:6]}",
+                    )
         extracted_texts[label] = raw[:200000]
         check_placeholders(label, raw)
         return {"rows": len(rows), "cols": len(rows[0]) if rows else 0}
@@ -747,6 +852,133 @@ def audit_xml(path, label):
     except Exception as exc:
         add_defect(label, "INVALID_XML", f"XML parse error: {exc}")
         return {"valid": False}
+
+def _seg_to_aabb_dist_2d(x1, y1, x2, y2, bx0, by0, bx1, by1):
+    if bx0 > bx1:
+        bx0, bx1 = bx1, bx0
+    if by0 > by1:
+        by0, by1 = by1, by0
+    def pt_aabb(px, py):
+        dx = max(bx0 - px, 0.0, px - bx1)
+        dy = max(by0 - py, 0.0, py - by1)
+        return math.hypot(dx, dy)
+    d1 = pt_aabb(x1, y1)
+    if d1 == 0.0:
+        return 0.0
+    d2 = pt_aabb(x2, y2)
+    if d2 == 0.0:
+        return 0.0
+    dx = x2 - x1
+    dy = y2 - y1
+    t0, t1 = 0.0, 1.0
+    for p, q in ((-dx, x1 - bx0), (dx, bx1 - x1), (-dy, y1 - by0), (dy, by1 - y1)):
+        if p == 0.0:
+            if q < 0.0:
+                t0 = 1.0
+                t1 = 0.0
+                break
+        else:
+            r = q / p
+            if p < 0.0:
+                if r > t1:
+                    t0 = 1.0
+                    t1 = 0.0
+                    break
+                if r > t0:
+                    t0 = r
+            else:
+                if r < t0:
+                    t0 = 1.0
+                    t1 = 0.0
+                    break
+                if r < t1:
+                    t1 = r
+    if t0 <= t1:
+        return 0.0
+    l2 = dx * dx + dy * dy
+    def pt_seg(px, py):
+        if l2 == 0.0:
+            return math.hypot(px - x1, py - y1)
+        t = max(0.0, min(1.0, ((px - x1) * dx + (py - y1) * dy) / l2))
+        return math.hypot(px - (x1 + t * dx), py - (y1 + t * dy))
+    return min(
+        d1,
+        d2,
+        pt_seg(bx0, by0),
+        pt_seg(bx0, by1),
+        pt_seg(bx1, by0),
+        pt_seg(bx1, by1),
+    )
+
+def _check_ifc_network_building_clearances(parsed_prop, building_boxes, label, defect_cb, depth=0):
+    if depth > 3 or not building_boxes:
+        return
+    if isinstance(parsed_prop, dict):
+        violations = []
+        seen_pairs = set()
+        for key in ("networks", "corridors", "roads"):
+            items = parsed_prop.get(key)
+            if not isinstance(items, list):
+                continue
+            for item in items[:200]:
+                if not isinstance(item, dict):
+                    continue
+                ntype = str(item.get("type") or item.get("kind") or item.get("category") or ("road" if key == "roads" else "")).lower()
+                if not any(tok in ntype for tok in ("road", "access", "corridor", "drive", "lane", "street", "fire_lane")):
+                    continue
+                if any(tok in ntype for tok in ("power", "mv", "lv", "elec", "pipe", "water", "chw", "sewer", "fiber", "telecom", "cable")):
+                    continue
+                geom = item.get("geom") or item.get("points") or item.get("path")
+                if not isinstance(geom, list) or len(geom) < 2:
+                    continue
+                try:
+                    width = float(item.get("width_m") if item.get("width_m") is not None else (item.get("width") or 0.0))
+                except (TypeError, ValueError):
+                    width = 0.0
+                if width < 0.0 or not math.isfinite(width):
+                    width = 0.0
+                half_w = width / 2.0
+                nid = str(item.get("id") or item.get("name") or key)
+                pts = []
+                for pt in geom[:500]:
+                    if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+                        try:
+                            fx, fy = float(pt[0]), float(pt[1])
+                            if math.isfinite(fx) and math.isfinite(fy):
+                                pts.append((fx, fy))
+                        except (TypeError, ValueError):
+                            continue
+                for i in range(len(pts) - 1):
+                    x1, y1 = pts[i]
+                    x2, y2 = pts[i + 1]
+                    for bname, bx0, by0, bx1, by1 in building_boxes:
+                        pair = (nid, bname)
+                        if pair in seen_pairs:
+                            continue
+                        hit = False
+                        if half_w > 0.05:
+                            if _seg_to_aabb_dist_2d(x1, y1, x2, y2, bx0, by0, bx1, by1) < (half_w - 0.05):
+                                hit = True
+                        else:
+                            if (bx1 - bx0) > 0.1 and (by1 - by0) > 0.1:
+                                if _seg_to_aabb_dist_2d(x1, y1, x2, y2, bx0 + 0.05, by0 + 0.05, bx1 - 0.05, by1 - 0.05) == 0.0:
+                                    hit = True
+                        if hit:
+                            seen_pairs.add(pair)
+                            violations.append(f"{nid} crosses {bname}")
+        if violations:
+            defect_cb(
+                label,
+                "IFC_CORRIDOR_INTERSECTS_BUILDING",
+                f"{len(violations)} corridor/road-vs-building footprint intersection(s): {', '.join(violations[:8])}",
+            )
+        for v in list(parsed_prop.values())[:50]:
+            if isinstance(v, (dict, list)):
+                _check_ifc_network_building_clearances(v, building_boxes, label, defect_cb, depth + 1)
+    elif isinstance(parsed_prop, list):
+        for item in parsed_prop[:50]:
+            if isinstance(item, (dict, list)):
+                _check_ifc_network_building_clearances(item, building_boxes, label, defect_cb, depth + 1)
 
 def audit_ifc(path, label):
     info = {}
@@ -822,7 +1054,9 @@ def audit_ifc(path, label):
                         )
                 except Exception as v_exc:
                     add_warning(label, "IFC_VALIDATE_ERROR", f"ifcopenshell.validate failed: {str(v_exc)[:160]}")
-            # 2) Bounded 3D Body geometry tessellation check
+            # 2) Bounded 3D Body geometry tessellation check + world-space building overlap boxes
+            building_boxes_3d = []
+            building_boxes_2d = []
             try:
                 import ifcopenshell.geom as _ifc_geom
                 GEOM_TYPES = frozenset({
@@ -831,6 +1065,13 @@ def audit_ifc(path, label):
                 })
                 SKIP_GEOM_CLASSES = ("IfcOpeningElement", "IfcSpace", "IfcAnnotation", "IfcGrid")
                 geom_settings = _ifc_geom.settings()
+                try:
+                    geom_settings.set(geom_settings.USE_WORLD_COORDS, True)
+                except Exception:
+                    try:
+                        geom_settings.set("use-world-coords", True)
+                    except Exception:
+                        pass
                 t0 = time.monotonic()
                 geom_checked = 0
                 geom_failures = []
@@ -862,6 +1103,15 @@ def audit_ifc(path, label):
                         verts = getattr(geom, "verts", None)
                         if verts is None or len(verts) == 0:
                             geom_failures.append(f"{elem.is_a()} '{ename}': empty tessellation")
+                        elif elem.is_a("IfcBuilding") and len(verts) >= 3:
+                            xs = verts[0::3]
+                            ys = verts[1::3]
+                            zs = verts[2::3]
+                            bx0, bx1 = min(xs), max(xs)
+                            by0, by1 = min(ys), max(ys)
+                            bz0, bz1 = min(zs), max(zs)
+                            building_boxes_3d.append((ename, bx0, by0, bz0, bx1, by1, bz1))
+                            building_boxes_2d.append((ename, bx0, by0, bx1, by1))
                     except Exception as g_exc:
                         geom_failures.append(f"{elem.is_a()} '{ename}': {str(g_exc)[:100]}")
                 info["geom_checked"] = geom_checked
@@ -872,11 +1122,27 @@ def audit_ifc(path, label):
                         "IFC_GEOM_TESSELLATION_ERROR",
                         f"{len(geom_failures)}/{geom_checked} product(s) failed Body tessellation: {'; '.join(geom_failures[:6])}",
                     )
+                b_overlaps = []
+                for bi in range(len(building_boxes_3d)):
+                    n1, ax0, ay0, az0, ax1, ay1, az1 = building_boxes_3d[bi]
+                    for bj in range(bi + 1, len(building_boxes_3d)):
+                        n2, cx0, cy0, cz0, cx1, cy1, cz1 = building_boxes_3d[bj]
+                        ox = min(ax1, cx1) - max(ax0, cx0)
+                        oy = min(ay1, cy1) - max(ay0, cy0)
+                        oz = min(az1, cz1) - max(az0, cz0)
+                        if ox > 0.05 and oy > 0.05 and oz > 0.05:
+                            b_overlaps.append(f"{n1} vs {n2} ({ox:.2f}x{oy:.2f}x{oz:.2f})")
+                if b_overlaps:
+                    add_defect(
+                        label,
+                        "IFC_BUILDING_OVERLAP",
+                        f"{len(b_overlaps)} world-space IfcBuilding AABB overlap(s): {', '.join(b_overlaps[:8])}",
+                    )
             except ImportError:
                 pass
             except Exception as g_top_exc:
                 add_warning(label, "IFC_GEOM_CHECK_ERROR", f"ifcopenshell.geom check failed: {str(g_top_exc)[:160]}")
-            # 3) Check JSON graph/network payloads embedded in IfcPropertySingleValue
+            # 3) Check JSON graph/network payloads and 2D corridor-vs-building clearances embedded in IfcPropertySingleValue
             try:
                 for psv in model.by_type("IfcPropertySingleValue")[:500]:
                     nv = getattr(psv, "NominalValue", None)
@@ -889,6 +1155,7 @@ def audit_ifc(path, label):
                             except ValueError:
                                 continue
                             check_json_graph_refs(parsed_prop, label, add_defect)
+                            _check_ifc_network_building_clearances(parsed_prop, building_boxes_2d, label, add_defect)
             except Exception:
                 pass
     except ImportError:
@@ -1294,6 +1561,171 @@ def check_json_graph_refs(obj: Any, label: str, defect_cb: Any, depth: int = 0) 
         check_json_graph_refs(item, label, defect_cb, depth + 1)
 
 
+def _seg_to_aabb_dist_2d(
+    x1: float,
+    y1: float,
+    x2: float,
+    y2: float,
+    bx0: float,
+    by0: float,
+    bx1: float,
+    by1: float,
+) -> float:
+  """Returns exact minimum 2D Euclidean distance between a segment and an axis-aligned box."""
+  import math  # pylint: disable=import-outside-toplevel
+
+  if bx0 > bx1:
+    bx0, bx1 = bx1, bx0
+  if by0 > by1:
+    by0, by1 = by1, by0
+
+  def _pt_aabb(px: float, py: float) -> float:
+    return math.hypot(max(bx0 - px, 0.0, px - bx1), max(by0 - py, 0.0, py - by1))
+
+  d1 = _pt_aabb(x1, y1)
+  if d1 == 0.0:
+    return 0.0
+  d2 = _pt_aabb(x2, y2)
+  if d2 == 0.0:
+    return 0.0
+  dx = x2 - x1
+  dy = y2 - y1
+  t0, t1 = 0.0, 1.0
+  for p, q in ((-dx, x1 - bx0), (dx, bx1 - x1), (-dy, y1 - by0), (dy, by1 - y1)):
+    if p == 0.0:
+      if q < 0.0:
+        t0, t1 = 1.0, 0.0
+        break
+    else:
+      r = q / p
+      if p < 0.0:
+        if r > t1:
+          t0, t1 = 1.0, 0.0
+          break
+        if r > t0:
+          t0 = r
+      else:
+        if r < t0:
+          t0, t1 = 1.0, 0.0
+          break
+        if r < t1:
+          t1 = r
+  if t0 <= t1:
+    return 0.0
+  l2 = dx * dx + dy * dy
+
+  def _pt_seg(px: float, py: float) -> float:
+    if l2 == 0.0:
+      return math.hypot(px - x1, py - y1)
+    t = max(0.0, min(1.0, ((px - x1) * dx + (py - y1) * dy) / l2))
+    return math.hypot(px - (x1 + t * dx), py - (y1 + t * dy))
+
+  return min(
+      d1,
+      d2,
+      _pt_seg(bx0, by0),
+      _pt_seg(bx0, by1),
+      _pt_seg(bx1, by0),
+      _pt_seg(bx1, by1),
+  )
+
+
+def _check_ifc_network_building_clearances(
+    parsed_prop: Any,
+    building_boxes: list[tuple[str, float, float, float, float]],
+    label: str,
+    defect_cb: Any,
+    depth: int = 0,
+) -> None:
+  """Flags embedded 2D road/access corridors that intersect or clip IfcBuilding footprints."""
+  import math  # pylint: disable=import-outside-toplevel
+
+  if depth > 3 or not building_boxes:
+    return
+  if isinstance(parsed_prop, dict):
+    violations: list[str] = []
+    seen_pairs: set[tuple[str, str]] = set()
+    for key in ("networks", "corridors", "roads"):
+      items = parsed_prop.get(key)
+      if not isinstance(items, list):
+        continue
+      for item in items[:200]:
+        if not isinstance(item, dict):
+          continue
+        ntype = str(
+            item.get("type")
+            or item.get("kind")
+            or item.get("category")
+            or ("road" if key == "roads" else "")
+        ).lower()
+        if not any(
+            tok in ntype
+            for tok in ("road", "access", "corridor", "drive", "lane", "street", "fire_lane")
+        ):
+          continue
+        if any(
+            tok in ntype
+            for tok in (
+                "power", "mv", "lv", "elec", "pipe", "water",
+                "chw", "sewer", "fiber", "telecom", "cable",
+            )
+        ):
+          continue
+        geom = item.get("geom") or item.get("points") or item.get("path")
+        if not isinstance(geom, list) or len(geom) < 2:
+          continue
+        try:
+          raw_w = item.get("width_m") if item.get("width_m") is not None else (item.get("width") or 0.0)
+          width = float(raw_w)
+        except (TypeError, ValueError):
+          width = 0.0
+        if width < 0.0 or not math.isfinite(width):
+          width = 0.0
+        half_w = width / 2.0
+        nid = str(item.get("id") or item.get("name") or key)
+        pts: list[tuple[float, float]] = []
+        for pt in geom[:500]:
+          if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+            try:
+              fx, fy = float(pt[0]), float(pt[1])
+              if math.isfinite(fx) and math.isfinite(fy):
+                pts.append((fx, fy))
+            except (TypeError, ValueError):
+              continue
+        for i in range(len(pts) - 1):
+          x1, y1 = pts[i]
+          x2, y2 = pts[i + 1]
+          for bname, bx0, by0, bx1, by1 in building_boxes:
+            pair = (nid, bname)
+            if pair in seen_pairs:
+              continue
+            hit = False
+            if half_w > 0.05:
+              if _seg_to_aabb_dist_2d(x1, y1, x2, y2, bx0, by0, bx1, by1) < (half_w - 0.05):
+                hit = True
+            elif (bx1 - bx0) > 0.1 and (by1 - by0) > 0.1:
+              if _seg_to_aabb_dist_2d(
+                  x1, y1, x2, y2, bx0 + 0.05, by0 + 0.05, bx1 - 0.05, by1 - 0.05
+              ) == 0.0:
+                hit = True
+            if hit:
+              seen_pairs.add(pair)
+              violations.append(f"{nid} crosses {bname}")
+    if violations:
+      defect_cb(
+          label,
+          "IFC_CORRIDOR_INTERSECTS_BUILDING",
+          f"{len(violations)} corridor/road-vs-building footprint intersection(s): {', '.join(violations[:8])}",
+      )
+    for v in list(parsed_prop.values())[:50]:
+      if isinstance(v, (dict, list)):
+        _check_ifc_network_building_clearances(v, building_boxes, label, defect_cb, depth + 1)
+  elif isinstance(parsed_prop, list):
+    for item in parsed_prop[:50]:
+      if isinstance(item, (dict, list)):
+        _check_ifc_network_building_clearances(item, building_boxes, label, defect_cb, depth + 1)
+
+
 def audit_ifc_bytes_locally(data: bytes, label: str) -> dict[str, Any]:
   """Runs host-side ifcopenshell EXPRESS schema + 3D Body tessellation audit.
 
@@ -1402,6 +1834,8 @@ def audit_ifc_bytes_locally(data: bytes, label: str) -> dict[str, Any]:
       except Exception as v_exc:  # pylint: disable=broad-exception-caught
         _add_warning(label, "IFC_VALIDATE_ERROR", f"ifcopenshell.validate failed: {str(v_exc)[:160]}")
 
+    building_boxes_3d: list[tuple[str, float, float, float, float, float, float]] = []
+    building_boxes_2d: list[tuple[str, float, float, float, float]] = []
     try:
       import ifcopenshell.geom as _ifc_geom  # pylint: disable=import-outside-toplevel
       geom_types = frozenset({
@@ -1410,6 +1844,13 @@ def audit_ifc_bytes_locally(data: bytes, label: str) -> dict[str, Any]:
       })
       skip_classes = ("IfcOpeningElement", "IfcSpace", "IfcAnnotation", "IfcGrid")
       geom_settings = _ifc_geom.settings()
+      try:
+        geom_settings.set(geom_settings.USE_WORLD_COORDS, True)
+      except Exception:  # pylint: disable=broad-exception-caught
+        try:
+          geom_settings.set("use-world-coords", True)
+        except Exception:  # pylint: disable=broad-exception-caught
+          pass
       t0 = time.monotonic()
       geom_checked = 0
       geom_failures: list[str] = []
@@ -1441,6 +1882,15 @@ def audit_ifc_bytes_locally(data: bytes, label: str) -> dict[str, Any]:
           verts = getattr(geom, "verts", None)
           if verts is None or len(verts) == 0:
             geom_failures.append(f"{elem.is_a()} '{ename}': empty tessellation")
+          elif elem.is_a("IfcBuilding") and len(verts) >= 3:
+            xs = verts[0::3]
+            ys = verts[1::3]
+            zs = verts[2::3]
+            bx0, bx1 = min(xs), max(xs)
+            by0, by1 = min(ys), max(ys)
+            bz0, bz1 = min(zs), max(zs)
+            building_boxes_3d.append((ename, bx0, by0, bz0, bx1, by1, bz1))
+            building_boxes_2d.append((ename, bx0, by0, bx1, by1))
         except Exception as g_exc:  # pylint: disable=broad-exception-caught
           geom_failures.append(f"{elem.is_a()} '{ename}': {str(g_exc)[:100]}")
       details["geom_checked"] = geom_checked
@@ -1450,6 +1900,22 @@ def audit_ifc_bytes_locally(data: bytes, label: str) -> dict[str, Any]:
             label,
             "IFC_GEOM_TESSELLATION_ERROR",
             f"{len(geom_failures)}/{geom_checked} product(s) failed Body tessellation: {'; '.join(geom_failures[:6])}",
+        )
+      b_overlaps: list[str] = []
+      for bi in range(len(building_boxes_3d)):
+        n1, ax0, ay0, az0, ax1, ay1, az1 = building_boxes_3d[bi]
+        for bj in range(bi + 1, len(building_boxes_3d)):
+          n2, cx0, cy0, cz0, cx1, cy1, cz1 = building_boxes_3d[bj]
+          ox = min(ax1, cx1) - max(ax0, cx0)
+          oy = min(ay1, cy1) - max(ay0, cy0)
+          oz = min(az1, cz1) - max(az0, cz0)
+          if ox > 0.05 and oy > 0.05 and oz > 0.05:
+            b_overlaps.append(f"{n1} vs {n2} ({ox:.2f}x{oy:.2f}x{oz:.2f})")
+      if b_overlaps:
+        _add_defect(
+            label,
+            "IFC_BUILDING_OVERLAP",
+            f"{len(b_overlaps)} world-space IfcBuilding AABB overlap(s): {', '.join(b_overlaps[:8])}",
         )
     except ImportError:
       pass
@@ -1468,6 +1934,7 @@ def audit_ifc_bytes_locally(data: bytes, label: str) -> dict[str, Any]:
             except ValueError:
               continue
             check_json_graph_refs(parsed_prop, label, _add_defect)
+            _check_ifc_network_building_clearances(parsed_prop, building_boxes_2d, label, _add_defect)
     except Exception:  # pylint: disable=broad-exception-caught
       pass
   finally:
