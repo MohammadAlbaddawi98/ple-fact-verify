@@ -806,7 +806,7 @@ class ToolExecutor:
           except Exception:  # pylint: disable=broad-exception-caught
             raw_bytes = None
         if raw_bytes:
-          host_res = await asyncio.to_thread(audit.audit_ifc_bytes_locally, raw_bytes, label)
+          host_res = await asyncio.to_thread(audit.audit_ifc_bytes_isolated, raw_bytes, label)
           if host_res.get("ran"):
             _merge(details, host_res)
       # `.ifc` members nested inside an audited `.zip` file
@@ -834,7 +834,7 @@ class ToolExecutor:
                     continue
                   if 0 < len(mbytes) <= max_ifc_fetch_bytes:
                     host_res = await asyncio.to_thread(
-                        audit.audit_ifc_bytes_locally, mbytes, f"{fpath}::{mname}"
+                        audit.audit_ifc_bytes_isolated, mbytes, f"{fpath}::{mname}"
                     )
                     if host_res.get("ran"):
                       _merge(nested[mname], host_res)

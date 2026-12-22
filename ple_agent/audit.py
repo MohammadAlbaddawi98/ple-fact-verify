@@ -2056,6 +2056,87 @@ def audit_ifc_bytes_locally(data: bytes, label: str) -> dict[str, Any]:
   }
 
 
+def audit_ifc_bytes_isolated(
+    data: bytes, label: str, timeout_sec: float = 25.0
+) -> dict[str, Any]:
+  """Runs `audit_ifc_bytes_locally` in a child subprocess to survive OpenCASCADE SIGSEGV."""
+  import subprocess  # pylint: disable=import-outside-toplevel
+  import sys  # pylint: disable=import-outside-toplevel
+
+  tmp_path = ""
+  try:
+    with tempfile.NamedTemporaryFile(suffix=".ifc", delete=False) as tf:
+      tf.write(data)
+      tmp_path = tf.name
+    src_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    sub_env = dict(os.environ)
+    existing_pp = sub_env.get("PYTHONPATH", "")
+    sub_env["PYTHONPATH"] = f"{src_root}{os.pathsep}{existing_pp}" if existing_pp else src_root
+    code = (
+        "import json, pathlib, sys; "
+        "from ple_agent.audit import audit_ifc_bytes_locally; "
+        "print(json.dumps(audit_ifc_bytes_locally(pathlib.Path(sys.argv[1]).read_bytes(), sys.argv[2])))"
+    )
+    try:
+      proc = subprocess.run(
+          [sys.executable, "-c", code, tmp_path, label],
+          capture_output=True,
+          text=True,
+          timeout=timeout_sec,
+          env=sub_env,
+      )
+    except subprocess.TimeoutExpired:
+      return {
+          "ran": True,
+          "hard_defects": [{
+              "path": label,
+              "code": "IFC_GEOM_TIMEOUT",
+              "message": f"Host IFC validator timed out after {timeout_sec:.0f}s; simplify/fix malformed geometry.",
+          }],
+          "warnings": [],
+          "details": {"timeout": True},
+      }
+    if proc.returncode != 0:
+      return {
+          "ran": True,
+          "hard_defects": [{
+              "path": label,
+              "code": "IFC_GEOM_CRASH",
+              "message": (
+                  f"Host IFC validator crashed (rc={proc.returncode}, likely malformed"
+                  " STEP/OpenCASCADE geometry); rewrite valid IFC4 geometry and re-verify."
+              ),
+          }],
+          "warnings": [],
+          "details": {"crash_rc": proc.returncode},
+      }
+    lines = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
+    for ln in reversed(lines):
+      if ln.startswith("{") and ln.endswith("}"):
+        try:
+          parsed = json.loads(ln)
+          if isinstance(parsed, dict) and "ran" in parsed:
+            return parsed
+        except ValueError:
+          continue
+    return {
+        "ran": False,
+        "hard_defects": [],
+        "warnings": [{
+            "path": label,
+            "code": "IFC_HOST_AUDIT_PARSE_ERROR",
+            "message": (proc.stdout or proc.stderr or "")[:200],
+        }],
+        "details": {},
+    }
+  finally:
+    if tmp_path:
+      try:
+        os.unlink(tmp_path)
+      except OSError:
+        pass
+
+
 def build_preflight_command(workdir: str) -> str:
   """Returns a safe bash command running the bounded preflight inventory."""
   return _python_exec_cmd(_PREFLIGHT_PY, raw_arg=workdir)
