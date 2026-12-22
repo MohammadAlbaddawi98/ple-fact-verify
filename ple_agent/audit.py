@@ -1528,6 +1528,35 @@ for p in paths:
         entry["details"] = audit_single_file(p, p, depth=0)
     report["files"][p] = entry
 
+# Reconcile standalone MISSING_FILE defects when a non-empty verified member
+# with the exact same basename is already packaged inside an audited ZIP.
+zip_member_basenames = {}
+for zp, zinfo in report["files"].items():
+    if not isinstance(zinfo, dict) or not zinfo.get("exists"):
+        continue
+    zdet = zinfo.get("details")
+    if isinstance(zdet, dict):
+        for m in zdet.get("members") or ():
+            if isinstance(m, dict) and (m.get("size") or 0) > 0:
+                mbn = os.path.basename(str(m.get("name") or "")).strip().lower()
+                if mbn and mbn not in zip_member_basenames:
+                    zip_member_basenames[mbn] = zp
+if zip_member_basenames:
+    kept_defects = []
+    for d in report["hard_defects"]:
+        if isinstance(d, dict) and d.get("code") == "MISSING_FILE":
+            bn = os.path.basename(str(d.get("path") or "")).strip().lower()
+            if bn and bn in zip_member_basenames:
+                add_warning(
+                    str(d.get("path") or ""),
+                    "PACKAGED_IN_ZIP",
+                    f"Standalone path not on disk, but member '{bn}' is verified inside '{zip_member_basenames[bn]}'.",
+                )
+                continue
+        kept_defects.append(d)
+    report["hard_defects"] = kept_defects
+    report["ok"] = not bool(report["hard_defects"])
+
 # Cross-document check 1: flag superseded/obsolete revision values that still
 # appear in delivered files (including comma/decimal variants like 2,500 or 2500.0).
 for sup in superseded:

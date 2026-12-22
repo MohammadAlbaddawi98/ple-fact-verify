@@ -677,6 +677,16 @@ class ToolExecutor:
         {"key": f.key, "value": f.value, "unit": f.unit, "revision": f.revision}
         for f in self.state.facts.active_facts()
     ]
+    actual_disk = {
+        self.resolve_audit_path(p)
+        for p in (self.state.modified_paths + self.state.discovered_paths)
+        if p
+    }
+    req_only = {
+        self.resolve_audit_path(p)
+        for p in self.state.checklist.deliverable_paths()
+        if p
+    } - actual_disk
     cmd = audit.build_audit_command(
         resolved,
         active_facts=active,
@@ -687,6 +697,41 @@ class ToolExecutor:
     res = await self.session.exec(cmd, timeout_sec=60)
     parsed = audit.parse_audit_output(res.get("output") or "")
     await self._run_host_ifc_fallback(parsed)
+    # Reconcile stale tentative Turn-1 checklist paths when real deliverables exist on disk.
+    if paths is None and req_only:
+      p_files = parsed.get("files") or {}
+      existing_exts = {
+          posixpath.splitext(p)[1].lower()
+          for p, finfo in p_files.items()
+          if p in actual_disk
+          and isinstance(finfo, dict)
+          and finfo.get("exists")
+          and not (finfo.get("is_dir") and not finfo.get("file_count"))
+      }
+      if existing_exts:
+        doc_exts = {".txt", ".md", ".docx", ".pdf"}
+        kept_hd: list[dict[str, Any]] = []
+        for d in parsed.get("hard_defects") or []:
+          dpath = str(d.get("path") or "") if isinstance(d, dict) else ""
+          if isinstance(d, dict) and d.get("code") == "MISSING_FILE" and dpath in req_only:
+            dext = posixpath.splitext(dpath)[1].lower()
+            if (
+                dext in existing_exts
+                or ".zip" in existing_exts
+                or (dext in doc_exts and bool(existing_exts & doc_exts))
+            ):
+              parsed.setdefault("warnings", []).append({
+                  "path": dpath,
+                  "code": "UNMATCHED_CHECKLIST_PATH",
+                  "message": (
+                      "Tentative Turn-1 checklist path not on disk; real"
+                      " deliverable(s) were written to discovered path(s) instead."
+                  ),
+              })
+              continue
+          kept_hd.append(d)
+        parsed["hard_defects"] = kept_hd
+        parsed["ok"] = not bool(kept_hd)
     if competing_warnings:
       parsed.setdefault("warnings", []).extend(competing_warnings)
     if track_verifier:
@@ -966,12 +1011,38 @@ class ToolExecutor:
       return self.find_mcp(str(args.get("query", "")), read_only=read_only)
 
     if name == "mcp_call":
-      target_name = str(args.get("tool", ""))
-      target_args = args.get("arguments") or {}
+      target_name = str(args.get("tool") or "").strip()
+      target_args = args.get("arguments")
+      if target_args is None:
+        target_args = {}
       if isinstance(target_args, str):
         target_args = json.loads(target_args)
       if not isinstance(target_args, dict):
         return "error: mcp_call arguments must be a JSON object"
+      if not target_name and isinstance(target_args.get("tool"), str):
+        target_name = str(target_args.get("tool") or "").strip()
+        inner = target_args.get("arguments")
+        if isinstance(inner, str):
+          inner = json.loads(inner)
+        target_args = (
+            inner
+            if isinstance(inner, dict)
+            else {k: v for k, v in target_args.items() if k != "tool"}
+        )
+      elif target_name in self.mcp_map and "tool" in target_args:
+        schema_props = (
+            (self.mcp_map[target_name][1].get("inputSchema") or {}).get("properties") or {}
+        )
+        if "tool" not in schema_props:
+          nested_tool = str(target_args.get("tool") or "").strip()
+          nested_args = target_args.get("arguments")
+          if isinstance(nested_args, str):
+            nested_args = json.loads(nested_args)
+          if nested_tool in self.mcp_map and isinstance(nested_args, dict):
+            target_name = nested_tool
+            target_args = nested_args
+          else:
+            target_args = {k: v for k, v in target_args.items() if k != "tool"}
       return await self._call_mcp(target_name, target_args, read_only=read_only)
 
     if name in self.mcp_map:
