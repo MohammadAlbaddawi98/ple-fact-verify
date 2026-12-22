@@ -65,6 +65,7 @@ out = {
     "template_schemas": {},
     "revision_signals": [],
     "starter_stubs": [],
+    "validator_scripts": [],
 }
 
 SKIP_DIRS = {"__pycache__", "node_modules", ".git", ".venv", "venv"}
@@ -73,6 +74,10 @@ REV_SIGNAL_RE = re.compile(
     re.I,
 )
 TEMPLATE_FILE_RE = re.compile(r"template|register|schedule|matrix", re.I)
+VALIDATOR_SCRIPT_RE = re.compile(
+    r"(?:oracle|validat|check|verify|linter?|audit|self[_-]?test)", re.I
+)
+VALIDATOR_EXTS = {".py", ".sh"}
 STUB_EXTS = {".py", ".ifc", ".dxf", ".xlsx", ".docx", ".csv", ".json"}
 _tmpl_candidates = []
 
@@ -125,6 +130,14 @@ for root in roots:
                 and ("/submission/" in full_low or "/output/" in full_low)
             ):
                 out["starter_stubs"].append(full_norm)
+            if (
+                len(out["validator_scripts"]) < 10
+                and ext in VALIDATOR_EXTS
+                and VALIDATOR_SCRIPT_RE.search(bn_low)
+                and "/submission/" not in full_low
+                and "/output/" not in full_low
+            ):
+                out["validator_scripts"].append(full_norm)
             if (
                 ext in (".xlsx", ".csv")
                 and 0 < size <= 10 * 1024 * 1024

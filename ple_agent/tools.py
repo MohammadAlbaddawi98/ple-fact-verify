@@ -570,17 +570,24 @@ class ToolExecutor:
           if stubs
           else ""
       )
+      validators = [str(p) for p in (data.get("validator_scripts") or [])[:10]]
+      validator_section = (
+          "\n- Workspace Validator / Checker Scripts (inspect and run on your deliverables before finishing):\n"
+          + "\n".join(f"  - {p}" for p in validators)
+          if validators
+          else ""
+      )
       summary = (
           f"Container Preflight Inventory (Python {data.get('python', '?')},"
           f" free_disk={data.get('free_disk_mb', '?')} MB):\n"
           f"- Installed Python libs: {pkgs}\n"
           f"- CLI tools: {cli}\n"
           f"{proj_line}"
-          f"- Initial files under {self.session.workdir}"
+          f"{tmpl_section}{rev_section}{stub_section}{validator_section}"
+          f"\n- Initial files under {self.session.workdir}"
           f" (and /filesystem if present):\n{entries_str}"
-          f"{tmpl_section}{rev_section}{stub_section}"
       )
-      self.state.preflight_summary = summary[:5500]
+      self.state.preflight_summary = summary[:6000]
       return self.state.preflight_summary
     except Exception as exc:  # pylint: disable=broad-exception-caught
       await self.session.log(f"preflight skipped: {exc}")
