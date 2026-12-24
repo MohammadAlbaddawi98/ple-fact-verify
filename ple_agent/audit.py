@@ -139,8 +139,8 @@ for root in roots:
             ):
                 out["validator_scripts"].append(full_norm)
             if (
-                ext in (".xlsx", ".csv")
-                and 0 < size <= 10 * 1024 * 1024
+                (ext in (".xlsx", ".csv") and 0 < size <= 10 * 1024 * 1024)
+                or (ext == ".json" and 0 < size <= 2 * 1024 * 1024)
             ):
                 is_strict = "/template/" in full_low or "/templates/" in full_low
                 if is_strict or TEMPLATE_FILE_RE.search(bn_low):
@@ -200,6 +200,11 @@ for _prio, tpath, bn_low, ext, is_strict in _tmpl_candidates:
                                     ]
                 finally:
                     wb.close()
+        elif ext == ".json":
+            with open(tpath, "r", encoding="utf-8-sig", errors="replace") as fh:
+                obj = json.load(fh)
+            if isinstance(obj, dict) and obj:
+                sheets["_json_keys"] = [str(k) for k in list(obj.keys())[:40]]
     except Exception:
         continue
     if sheets:
@@ -332,11 +337,11 @@ MAX_FILE_BYTES = 95 * 1024 * 1024
 XLSX_ERRORS = frozenset({"#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!", "#NULL!"})
 PLACEHOLDER_RE = re.compile(r"\b(TBD|TODO|FIXME|XXX|PLACEHOLDER)\b|\[INSERT\b", re.I)
 TEMPLATE_ANGLE_RE = re.compile(
-    r"<\s*(?:what|the|your|insert|enter|specify|fill|document|clause|value|wall|item|unit|source|name|date|id|description|requirement|notes?|list|path|number|title|scope|type|status|summary|rationale)\b[^<>]{1,80}>",
+    r"<\s*(?:what|the|your|insert|enter|specify|fill|document|clause|value|wall|item|unit|source|name|date|id|description|requirement|notes?|list|path|number|title|scope|type|status|summary|rationale|key|pier|system|section|method)\b[^<>]{1,80}>",
     re.I,
 )
 TEMPLATE_CHOICE_RE = re.compile(
-    r"^(?:hard\s+or\s+soft|yes\s+or\s+no|pass\s+or\s+fail|true\s+or\s+false|enter\s+value|insert\s+value)$",
+    r"^(?:hard\s+or\s+soft|yes\s+or\s+no|pass\s+or\s+fail|true\s+or\s+false|lrfd\s+or\s+asd|enter\s+value|insert\s+value)$",
     re.I,
 )
 REGISTER_NAME_RE = re.compile(r"register|schedule|matrix|compliance|findings|constraint", re.I)
@@ -901,6 +906,24 @@ def check_json_graph_refs(obj, label, defect_cb, depth=0):
             if isinstance(item, (dict, list)):
                 check_json_graph_refs(item, label, defect_cb, depth + 1)
 
+def _collect_json_template_placeholders(obj, hits, depth=0, loc="$"):
+    if depth > 5 or len(hits) >= 10:
+        return
+    if isinstance(obj, str):
+        s = obj.strip()
+        if s and (TEMPLATE_ANGLE_RE.search(s) or TEMPLATE_CHOICE_RE.fullmatch(s)):
+            hits.append(f"{loc}={s[:60]}")
+    elif isinstance(obj, dict):
+        for k, v in list(obj.items())[:100]:
+            if len(hits) >= 10:
+                break
+            _collect_json_template_placeholders(v, hits, depth + 1, f"{loc}.{k}")
+    elif isinstance(obj, list):
+        for i, item in enumerate(obj[:50]):
+            if len(hits) >= 10:
+                break
+            _collect_json_template_placeholders(item, hits, depth + 1, f"{loc}[{i}]")
+
 def audit_json(path, label):
     try:
         with open(path, "r", encoding="utf-8") as fh:
@@ -911,6 +934,31 @@ def audit_json(path, label):
         extracted_texts[label] = raw[:200000]
         check_placeholders(label, raw)
         check_json_graph_refs(parsed, label, add_defect)
+        contract = _template_contract_for(label)
+        if contract is not None and isinstance(contract["sheets"].get("_json_keys"), list):
+            req_keys = [str(k) for k in contract["sheets"]["_json_keys"]]
+            if not isinstance(parsed, dict):
+                add_defect(
+                    label,
+                    "JSON_TEMPLATE_SCHEMA_MISMATCH",
+                    f"Top-level JSON object expected matching template key(s): {req_keys[:12]}",
+                )
+            else:
+                missing_keys = [k for k in req_keys if k not in parsed]
+                if missing_keys:
+                    add_defect(
+                        label,
+                        "JSON_TEMPLATE_SCHEMA_MISMATCH",
+                        f"JSON is missing required template top-level key(s): {missing_keys[:12]}",
+                    )
+        tmpl_hits = []
+        _collect_json_template_placeholders(parsed, tmpl_hits)
+        if tmpl_hits:
+            add_defect(
+                label,
+                "JSON_TEMPLATE_PLACEHOLDER",
+                f"Unfilled template placeholder(s) remain in JSON: {tmpl_hits[:8]}",
+            )
         return {"valid": True}
     except Exception as exc:
         add_defect(label, "INVALID_JSON", f"JSON parse error: {exc}")
@@ -1039,12 +1087,69 @@ def _butt_strip_intersects_aabb_2d(x1, y1, x2, y2, half_w, bx0, by0, bx1, by1, e
             return False
     return True
 
-def _check_ifc_network_building_clearances(parsed_prop, building_boxes, label, defect_cb, depth=0):
+def _point_to_aabb_dist_2d(px, py, bx0, by0, bx1, by1):
+    dx = max(bx0 - px, 0.0, px - bx1)
+    dy = max(by0 - py, 0.0, py - by1)
+    return math.hypot(dx, dy)
+
+def _seg_intersects_seg_2d(ax, ay, bx, by, cx, cy, dx, dy):
+    def _cross(ux, uy, vx, vy):
+        return ux * vy - uy * vx
+    d1 = _cross(dx - cx, dy - cy, ax - cx, ay - cy)
+    d2 = _cross(dx - cx, dy - cy, bx - cx, by - cy)
+    d3 = _cross(bx - ax, by - ay, cx - ax, cy - ay)
+    d4 = _cross(bx - ax, by - ay, dx - ax, dy - ay)
+    if ((d1 > 0 and d2 < 0) or (d1 < 0 and d2 > 0)) and ((d3 > 0 and d4 < 0) or (d3 < 0 and d4 > 0)):
+        return True
+    def _on(px, py, qx, qy, rx, ry):
+        return min(px, rx) - 1e-12 <= qx <= max(px, rx) + 1e-12 and min(py, ry) - 1e-12 <= qy <= max(py, ry) + 1e-12
+    if abs(d1) <= 1e-12 and _on(cx, cy, ax, ay, dx, dy):
+        return True
+    if abs(d2) <= 1e-12 and _on(cx, cy, bx, by, dx, dy):
+        return True
+    if abs(d3) <= 1e-12 and _on(ax, ay, cx, cy, bx, by):
+        return True
+    if abs(d4) <= 1e-12 and _on(ax, ay, dx, dy, bx, by):
+        return True
+    return False
+
+def _point_to_seg_dist_2d(px, py, x1, y1, x2, y2):
+    vx, vy = x2 - x1, y2 - y1
+    l2 = vx * vx + vy * vy
+    if l2 <= 1e-18:
+        return math.hypot(px - x1, py - y1)
+    t = max(0.0, min(1.0, ((px - x1) * vx + (py - y1) * vy) / l2))
+    return math.hypot(px - (x1 + t * vx), py - (y1 + t * vy))
+
+def _segment_to_aabb_dist_2d(x1, y1, x2, y2, bx0, by0, bx1, by1):
+    if bx0 > bx1:
+        bx0, bx1 = bx1, bx0
+    if by0 > by1:
+        by0, by1 = by1, by0
+    if (bx0 <= x1 <= bx1 and by0 <= y1 <= by1) or (bx0 <= x2 <= bx1 and by0 <= y2 <= by1):
+        return 0.0
+    corners = ((bx0, by0), (bx1, by0), (bx1, by1), (bx0, by1))
+    for i in range(4):
+        cx, cy = corners[i]
+        dx, dy = corners[(i + 1) % 4]
+        if _seg_intersects_seg_2d(x1, y1, x2, y2, cx, cy, dx, dy):
+            return 0.0
+    best = min(
+        _point_to_aabb_dist_2d(x1, y1, bx0, by0, bx1, by1),
+        _point_to_aabb_dist_2d(x2, y2, bx0, by0, bx1, by1),
+    )
+    for cx, cy in corners:
+        best = min(best, _point_to_seg_dist_2d(cx, cy, x1, y1, x2, y2))
+    return best
+
+def _check_ifc_network_building_clearances(parsed_prop, building_boxes, label, defect_cb, depth=0, warn_cb=None):
     if depth > 3 or not building_boxes:
         return
     if isinstance(parsed_prop, dict):
         violations = []
         seen_pairs = set()
+        rc_warnings = []
+        seen_rc = {}
         for key in ("networks", "corridors", "roads"):
             items = parsed_prop.get(key)
             if not isinstance(items, list):
@@ -1087,19 +1192,35 @@ def _check_ifc_network_building_clearances(parsed_prop, building_boxes, label, d
                         if _butt_strip_intersects_aabb_2d(x1, y1, x2, y2, half_w, bx0, by0, bx1, by1):
                             seen_pairs.add(pair)
                             violations.append(f"{nid} crosses {bname}")
+                        elif warn_cb is not None and half_w > 0.1:
+                            dist = _segment_to_aabb_dist_2d(x1, y1, x2, y2, bx0, by0, bx1, by1)
+                            if dist < half_w - 0.05:
+                                prev = seen_rc.get(pair)
+                                if prev is None or dist < prev:
+                                    seen_rc[pair] = dist
         if violations:
             defect_cb(
                 label,
                 "IFC_CORRIDOR_INTERSECTS_BUILDING",
                 f"{len(violations)} corridor/road-vs-building footprint intersection(s): {', '.join(violations[:8])}",
             )
+        if warn_cb is not None and seen_rc:
+            for (nid, bname), dist in sorted(seen_rc.items()):
+                if (nid, bname) not in seen_pairs:
+                    rc_warnings.append(f"{nid} within {dist:.2f}m of {bname}")
+            if rc_warnings:
+                warn_cb(
+                    label,
+                    "IFC_CORRIDOR_ROUND_CAP_OVERLAP",
+                    f"{len(rc_warnings)} corridor/road centerline(s) lie within width/2 of building footprint(s) (round-capped buffer overlap): {', '.join(rc_warnings[:8])}. Pull centerline back >= width/2 clear of every building wall.",
+                )
         for v in list(parsed_prop.values())[:50]:
             if isinstance(v, (dict, list)):
-                _check_ifc_network_building_clearances(v, building_boxes, label, defect_cb, depth + 1)
+                _check_ifc_network_building_clearances(v, building_boxes, label, defect_cb, depth + 1, warn_cb=warn_cb)
     elif isinstance(parsed_prop, list):
         for item in parsed_prop[:50]:
             if isinstance(item, (dict, list)):
-                _check_ifc_network_building_clearances(item, building_boxes, label, defect_cb, depth + 1)
+                _check_ifc_network_building_clearances(item, building_boxes, label, defect_cb, depth + 1, warn_cb=warn_cb)
 
 def audit_ifc(path, label):
     info = {}
@@ -1276,7 +1397,9 @@ def audit_ifc(path, label):
                             except ValueError:
                                 continue
                             check_json_graph_refs(parsed_prop, label, add_defect)
-                            _check_ifc_network_building_clearances(parsed_prop, building_boxes_2d, label, add_defect)
+                            _check_ifc_network_building_clearances(
+                                parsed_prop, building_boxes_2d, label, add_defect, warn_cb=add_warning
+                            )
             except Exception:
                 pass
     except ImportError:
@@ -1757,12 +1880,83 @@ def _butt_strip_intersects_aabb_2d(
   return True
 
 
+def _segment_to_aabb_dist_2d(
+    x1: float,
+    y1: float,
+    x2: float,
+    y2: float,
+    bx0: float,
+    by0: float,
+    bx1: float,
+    by1: float,
+) -> float:
+  """Returns minimum Euclidean distance from a 2D line segment to an axis-aligned box."""
+  import math  # pylint: disable=import-outside-toplevel
+
+  if bx0 > bx1:
+    bx0, bx1 = bx1, bx0
+  if by0 > by1:
+    by0, by1 = by1, by0
+  if (bx0 <= x1 <= bx1 and by0 <= y1 <= by1) or (bx0 <= x2 <= bx1 and by0 <= y2 <= by1):
+    return 0.0
+
+  def _cross(ux: float, uy: float, vx: float, vy: float) -> float:
+    return ux * vy - uy * vx
+
+  def _on(px: float, py: float, qx: float, qy: float, rx: float, ry: float) -> bool:
+    return (
+        min(px, rx) - 1e-12 <= qx <= max(px, rx) + 1e-12
+        and min(py, ry) - 1e-12 <= qy <= max(py, ry) + 1e-12
+    )
+
+  def _seg_hit(ax: float, ay: float, bx: float, by: float, cx: float, cy: float, dx: float, dy: float) -> bool:
+    d1 = _cross(dx - cx, dy - cy, ax - cx, ay - cy)
+    d2 = _cross(dx - cx, dy - cy, bx - cx, by - cy)
+    d3 = _cross(bx - ax, by - ay, cx - ax, cy - ay)
+    d4 = _cross(bx - ax, by - ay, dx - ax, dy - ay)
+    if ((d1 > 0 and d2 < 0) or (d1 < 0 and d2 > 0)) and ((d3 > 0 and d4 < 0) or (d3 < 0 and d4 > 0)):
+      return True
+    if abs(d1) <= 1e-12 and _on(cx, cy, ax, ay, dx, dy):
+      return True
+    if abs(d2) <= 1e-12 and _on(cx, cy, bx, by, dx, dy):
+      return True
+    if abs(d3) <= 1e-12 and _on(ax, ay, cx, cy, bx, by):
+      return True
+    if abs(d4) <= 1e-12 and _on(ax, ay, dx, dy, bx, by):
+      return True
+    return False
+
+  corners = ((bx0, by0), (bx1, by0), (bx1, by1), (bx0, by1))
+  for i in range(4):
+    cx, cy = corners[i]
+    dx, dy = corners[(i + 1) % 4]
+    if _seg_hit(x1, y1, x2, y2, cx, cy, dx, dy):
+      return 0.0
+
+  def _pt_box(px: float, py: float) -> float:
+    return math.hypot(max(bx0 - px, 0.0, px - bx1), max(by0 - py, 0.0, py - by1))
+
+  def _pt_seg(px: float, py: float) -> float:
+    vx, vy = x2 - x1, y2 - y1
+    l2 = vx * vx + vy * vy
+    if l2 <= 1e-18:
+      return math.hypot(px - x1, py - y1)
+    t = max(0.0, min(1.0, ((px - x1) * vx + (py - y1) * vy) / l2))
+    return math.hypot(px - (x1 + t * vx), py - (y1 + t * vy))
+
+  best = min(_pt_box(x1, y1), _pt_box(x2, y2))
+  for cx, cy in corners:
+    best = min(best, _pt_seg(cx, cy))
+  return best
+
+
 def _check_ifc_network_building_clearances(
     parsed_prop: Any,
     building_boxes: list[tuple[str, float, float, float, float]],
     label: str,
     defect_cb: Any,
     depth: int = 0,
+    warn_cb: Any = None,
 ) -> None:
   """Flags embedded 2D road/access corridors that intersect or clip IfcBuilding footprints."""
   import math  # pylint: disable=import-outside-toplevel
@@ -1772,6 +1966,7 @@ def _check_ifc_network_building_clearances(
   if isinstance(parsed_prop, dict):
     violations: list[str] = []
     seen_pairs: set[tuple[str, str]] = set()
+    seen_rc: dict[tuple[str, str], float] = {}
     for key in ("networks", "corridors", "roads"):
       items = parsed_prop.get(key)
       if not isinstance(items, list):
@@ -1829,19 +2024,45 @@ def _check_ifc_network_building_clearances(
             if _butt_strip_intersects_aabb_2d(x1, y1, x2, y2, half_w, bx0, by0, bx1, by1):
               seen_pairs.add(pair)
               violations.append(f"{nid} crosses {bname}")
+            elif warn_cb is not None and half_w > 0.1:
+              dist = _segment_to_aabb_dist_2d(x1, y1, x2, y2, bx0, by0, bx1, by1)
+              if dist < half_w - 0.05:
+                prev = seen_rc.get(pair)
+                if prev is None or dist < prev:
+                  seen_rc[pair] = dist
     if violations:
       defect_cb(
           label,
           "IFC_CORRIDOR_INTERSECTS_BUILDING",
           f"{len(violations)} corridor/road-vs-building footprint intersection(s): {', '.join(violations[:8])}",
       )
+    if warn_cb is not None and seen_rc:
+      rc_warnings = [
+          f"{nid} within {dist:.2f}m of {bname}"
+          for (nid, bname), dist in sorted(seen_rc.items())
+          if (nid, bname) not in seen_pairs
+      ]
+      if rc_warnings:
+        warn_cb(
+            label,
+            "IFC_CORRIDOR_ROUND_CAP_OVERLAP",
+            (
+                f"{len(rc_warnings)} corridor/road centerline(s) lie within width/2 of building"
+                f" footprint(s) (round-capped buffer overlap): {', '.join(rc_warnings[:8])}."
+                " Pull centerline back >= width/2 clear of every building wall."
+            ),
+        )
     for v in list(parsed_prop.values())[:50]:
       if isinstance(v, (dict, list)):
-        _check_ifc_network_building_clearances(v, building_boxes, label, defect_cb, depth + 1)
+        _check_ifc_network_building_clearances(
+            v, building_boxes, label, defect_cb, depth + 1, warn_cb=warn_cb
+        )
   elif isinstance(parsed_prop, list):
     for item in parsed_prop[:50]:
       if isinstance(item, (dict, list)):
-        _check_ifc_network_building_clearances(item, building_boxes, label, defect_cb, depth + 1)
+        _check_ifc_network_building_clearances(
+            item, building_boxes, label, defect_cb, depth + 1, warn_cb=warn_cb
+        )
 
 
 def audit_ifc_bytes_locally(data: bytes, label: str) -> dict[str, Any]:
@@ -2052,7 +2273,9 @@ def audit_ifc_bytes_locally(data: bytes, label: str) -> dict[str, Any]:
             except ValueError:
               continue
             check_json_graph_refs(parsed_prop, label, _add_defect)
-            _check_ifc_network_building_clearances(parsed_prop, building_boxes_2d, label, _add_defect)
+            _check_ifc_network_building_clearances(
+                parsed_prop, building_boxes_2d, label, _add_defect, warn_cb=_add_warning
+            )
     except Exception:  # pylint: disable=broad-exception-caught
       pass
   finally:

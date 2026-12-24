@@ -549,7 +549,8 @@ class ToolExecutor:
         parts = []
         for sname, hdrs in list(sheets.items())[:3]:
           if isinstance(hdrs, list) and hdrs:
-            parts.append(f"{sname}: [{', '.join(str(h) for h in hdrs[:10])}]")
+            cap = 16 if sname == "_json_keys" else 10
+            parts.append(f"{sname}: [{', '.join(str(h) for h in hdrs[:cap])}]")
         if parts:
           tmpl_lines.append(f"  - {bn} ({kind}) -> {'; '.join(parts)}")
       tmpl_section = (
