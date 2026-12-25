@@ -578,6 +578,17 @@ class WorkflowRunner:
               or "(check workdir for deliverables)"
           )
       )
+      if self.state.source_documents:
+        from ple_agent.tools import _collapse_preflight_docs  # pylint: disable=import-outside-toplevel
+
+        collapsed_docs = _collapse_preflight_docs(self.state.source_documents, cap=30)
+        if collapsed_docs:
+          review_prompt_parts.append(
+              "## Active Project Source Documents (verify every active survey,"
+              " addendum, RFI, vendor catalog, and drawing was checked; ignore"
+              " archived/superseded files)\n"
+              + "\n".join(f"- {p}" for p in collapsed_docs)
+          )
       if self.state.actions.calls:
         review_prompt_parts.append(
             "## Executed State-Mutating MCP Actions (verify via read-only tools;"

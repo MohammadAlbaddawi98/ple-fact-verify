@@ -26,6 +26,32 @@ from ple_agent.config import Config
 from ple_agent.state import WorkspaceState
 
 
+def _collapse_preflight_docs(paths: list[str], cap: int = 35) -> list[str]:
+  """Collapses >=5 sibling files sharing a leading prefix into one summary line."""
+  buckets: dict[tuple[str, str], list[str]] = {}
+  for raw in paths:
+    norm = str(raw or "").replace("\\", "/")
+    if not norm:
+      continue
+    pdir, bn = posixpath.split(norm)
+    stem = posixpath.splitext(bn)[0]
+    m_pre = re.match(r"^([A-Za-z]+(?:_[A-Za-z]+)*?)(?:[_-][A-Za-z]?\d|[_-]\d)", stem)
+    pfx = m_pre.group(1) if m_pre else ""
+    key = (pdir, pfx.lower()) if pfx else (pdir, bn.lower())
+    buckets.setdefault(key, []).append(norm)
+  out: list[str] = []
+  for (pdir, _k), grp in sorted(buckets.items()):
+    if len(grp) >= 5:
+      grp_s = sorted(grp)
+      first_bn = posixpath.basename(grp_s[0])
+      last_bn = posixpath.basename(grp_s[-1])
+      prefix = f"{pdir}/" if pdir else ""
+      out.append(f"{prefix}{first_bn} .. {last_bn} ({len(grp_s)} files)")
+    else:
+      out.extend(sorted(grp))
+  return out[:cap]
+
+
 def tool_spec(
     name: str, description: str, required: list[str], /, **properties: Any
 ) -> dict[str, Any]:
@@ -630,11 +656,24 @@ class ToolExecutor:
           if validators
           else ""
       )
-      src_docs = [str(p) for p in (data.get("source_documents") or [])[:30]]
+      self.state.source_documents = [
+          str(p) for p in (data.get("source_documents") or []) if isinstance(p, str)
+      ]
+      self.state.archived_documents = [
+          str(p) for p in (data.get("archived_documents") or []) if isinstance(p, str)
+      ]
+      src_docs = _collapse_preflight_docs(self.state.source_documents, cap=35)
       src_doc_section = (
-          "\n- Source Project Documents (scan ALL when building constraint registers/schedules/reviews):\n"
+          "\n- Active Source Project Documents (scan ALL when building constraint registers/schedules/reviews):\n"
           + "\n".join(f"  - {p}" for p in src_docs)
           if src_docs
+          else ""
+      )
+      arch_docs = self.state.archived_documents[:12]
+      arch_doc_section = (
+          "\n- Archived / Superseded Files (DO NOT cite as governing):\n"
+          + "\n".join(f"  - {p}" for p in arch_docs)
+          if arch_docs
           else ""
       )
       summary = (
@@ -643,7 +682,7 @@ class ToolExecutor:
           f"- Installed Python libs: {pkgs}\n"
           f"- CLI tools: {cli}\n"
           f"{proj_line}"
-          f"{tmpl_section}{rev_section}{stub_section}{validator_section}{src_doc_section}"
+          f"{tmpl_section}{rev_section}{stub_section}{validator_section}{src_doc_section}{arch_doc_section}"
           f"\n- Initial files under {self.session.workdir}"
           f" (and /filesystem if present):\n{entries_str}"
       )
@@ -760,6 +799,7 @@ class ToolExecutor:
         superseded=self.state.facts.superseded_entries(),
         stale_facts=stale,
         template_schemas=self.state.template_schemas,
+        source_documents=self.state.source_documents,
     )
     res = await self.session.exec(cmd, timeout_sec=60)
     parsed = audit.parse_audit_output(res.get("output") or "")

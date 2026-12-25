@@ -67,20 +67,29 @@ out = {
     "starter_stubs": [],
     "validator_scripts": [],
     "source_documents": [],
+    "archived_documents": [],
 }
 
 SKIP_DIRS = {"__pycache__", "node_modules", ".git", ".venv", "venv"}
 REV_SIGNAL_RE = re.compile(
-    r"(?:rev[\s_.-]?\d|rev[\s_.-]?[a-z]\b|addend|rfi\b|amend|draft|errata|supersede|bulletin|change[_-]?order)",
+    r"(?:rev[\s_.-]?\d|rev[\s_.-]?[a-z]\b|addend|rfi\b|amend|draft|errata|supersede|cancelled|canceled|obsolete|bulletin|change[_-]?order)",
     re.I,
 )
+_ARCHIVE_OR_SUP_RE = re.compile(
+    r"(?:/|^)(?:90_archive|archive|archived|superseded|obsolete|cancelled|canceled|old)(?:/|_|-|\b)|(?:superseded|cancelled|canceled|obsolete)",
+    re.I,
+)
+_LIBRARY_RE = re.compile(r"(?:/|^)library(?:/|$)", re.I)
+_META_SKIP_BASENAMES = frozenset({
+    "readme.txt", "readme.md", "sha256sums", "task.md", "instruction.md", ".keep",
+})
 TEMPLATE_FILE_RE = re.compile(r"template|register|schedule|matrix", re.I)
 VALIDATOR_SCRIPT_RE = re.compile(
     r"(?:oracle|validat|check|verify|linter?|audit|self[_-]?test)", re.I
 )
 VALIDATOR_EXTS = {".py", ".sh"}
 STUB_EXTS = {".py", ".ifc", ".dxf", ".xlsx", ".docx", ".csv", ".json"}
-SOURCE_DOC_EXTS = {".pdf", ".xlsx", ".xls", ".csv", ".docx", ".ifc", ".dxf", ".json", ".md", ".txt"}
+SOURCE_DOC_EXTS = {".pdf", ".xlsx", ".xls", ".csv", ".docx", ".ifc", ".dxf", ".json", ".md", ".txt", ".xml", ".eml"}
 _tmpl_candidates = []
 
 roots = []
@@ -93,7 +102,7 @@ for candidate in (workdir, "/app/output", "/filesystem"):
             roots.append(candidate)
 
 seen_entries = 0
-max_entries = 80
+max_entries = 100
 max_fingerprints = 5000
 for root in roots:
     base_depth = root.rstrip("/").count("/")
@@ -124,7 +133,12 @@ for root in roots:
                 out["file_fingerprints"][full] = [size, mtime_ns]
             else:
                 out["fingerprints_truncated"] = True
-            if len(out["revision_signals"]) < 20 and REV_SIGNAL_RE.search(bn_low):
+            is_archived = bool(_ARCHIVE_OR_SUP_RE.search(full_norm))
+            if (
+                len(out["revision_signals"]) < 20
+                and (REV_SIGNAL_RE.search(bn_low) or is_archived)
+                and full_norm not in out["revision_signals"]
+            ):
                 out["revision_signals"].append(full_norm)
             if (
                 len(out["starter_stubs"]) < 12
@@ -141,15 +155,20 @@ for root in roots:
             ):
                 out["validator_scripts"].append(full_norm)
             elif (
-                len(out["source_documents"]) < 40
-                and ext in SOURCE_DOC_EXTS
+                ext in SOURCE_DOC_EXTS
+                and bn_low not in _META_SKIP_BASENAMES
                 and "/submission/" not in full_low
                 and "/output/" not in full_low
                 and "/template/" not in full_low
                 and "/templates/" not in full_low
                 and not full_low.startswith("/tmp/")
             ):
-                out["source_documents"].append(full_norm)
+                if is_archived:
+                    if len(out["archived_documents"]) < 25:
+                        out["archived_documents"].append(full_norm)
+                elif not _LIBRARY_RE.search(full_norm):
+                    if len(out["source_documents"]) < 80:
+                        out["source_documents"].append(full_norm)
             if (
                 (ext in (".xlsx", ".csv") and 0 < size <= 10 * 1024 * 1024)
                 or (ext == ".json" and 0 < size <= 2 * 1024 * 1024)
@@ -157,11 +176,16 @@ for root in roots:
                 is_strict = "/template/" in full_low or "/templates/" in full_low
                 if is_strict or TEMPLATE_FILE_RE.search(bn_low):
                     _tmpl_candidates.append((0 if is_strict else 1, full, bn_low, ext, is_strict))
-            if depth <= 3 and seen_entries < max_entries:
+            if (
+                depth <= 4
+                and seen_entries < max_entries
+                and bn_low not in (".keep", "sha256sums")
+                and ext != ".pyc"
+            ):
                 out["entries"].append(f"{full} ({size}B)")
                 seen_entries += 1
                 if seen_entries >= max_entries:
-                    out["entries"].append("... (truncated at 80 entries)")
+                    out["entries"].append("... (truncated at 100 entries)")
 
 # Extract compact template schemas (strict templates prioritized first, bounded to 12).
 _tmpl_candidates.sort(key=lambda t: (t[0], t[1]))
@@ -334,6 +358,8 @@ active_facts = payload.get("active_facts") or []
 superseded = payload.get("superseded") or []
 stale_facts = payload.get("stale_facts") or []
 template_schemas = payload.get("template_schemas") or {}
+source_documents = payload.get("source_documents") or []
+register_texts = []
 
 _TMPL_SUFFIX_RE = re.compile(r"(?:[_-]+(?:template|blank|starter|example|sample))+$", re.I)
 
@@ -543,6 +569,7 @@ def audit_xlsx(path, label):
             is_constraint_sheet = bool(CONSTRAINT_REG_RE.search(f"{label} {name}"))
             skip_item_sheet = bool(ITEM_SKIP_SHEET_RE.search(name))
             data_rows = 0
+            reg_text_start = len(text_parts)
             for r_idx, (row_f, row_v) in enumerate(
                 itertools.zip_longest(
                     ws_f.iter_rows(values_only=True),
@@ -704,6 +731,10 @@ def audit_xlsx(path, label):
                     "REGISTER_POINTER_VALUE_WARNING",
                     f"Register/compliance sheet '{name}' contains pointer/non-numeric value(s) ({', '.join(pointer_hits[:6])}); replace table/drawing pointers with explicit atomic numeric limits and units.",
                 )
+            if is_constraint_sheet and data_rows >= 1:
+                reg_chunk = " ".join(text_parts[reg_text_start:])
+                if reg_chunk:
+                    register_texts.append(reg_chunk[:200000])
             sheet_headers_norm[str(name).strip().lower()] = {
                 h.strip().lower() for h in header_map.values() if h.strip()
             }
@@ -1233,6 +1264,8 @@ def audit_csv(path, label):
                         f"CSV is missing required template column(s): {missing_csv[:8]}",
                     )
         extracted_texts[label] = raw[:200000]
+        if rows and is_constraint_csv and data_rows >= 1:
+            register_texts.append(raw[:200000])
         check_placeholders(label, raw)
         return {"rows": len(rows), "cols": len(rows[0]) if rows else 0}
     except Exception as exc:
@@ -1593,7 +1626,18 @@ else:
         GEOM_TYPES = frozenset({"SweptSolid", "Brep", "CSG", "Clipping", "Tessellation", "SolidModel", "MappedRepresentation", "SurfaceModel", "AdvancedSweptSolid"})
         SKIP_GEOM_CLASSES = ("IfcOpeningElement", "IfcSpace", "IfcAnnotation", "IfcGrid")
         MEP_CLASSES = frozenset({"IfcCableCarrierSegment", "IfcPipeSegment", "IfcDuctSegment", "IfcCableSegment", "IfcFlowSegment", "IfcDistributionFlowElement"})
-        OBS_CLASSES = frozenset({"IfcColumn", "IfcBeam", "IfcSlab", "IfcWall", "IfcWallStandardCase", "IfcFurniture"})
+        OBS_CLASSES = frozenset({
+            "IfcColumn", "IfcBeam", "IfcSlab", "IfcWall", "IfcWallStandardCase",
+            "IfcMember", "IfcPlate", "IfcRoof", "IfcStair", "IfcRamp",
+            "IfcFooting", "IfcCurtainWall", "IfcCovering",
+            "IfcFurniture", "IfcFurnishingElement", "IfcFireSuppressionTerminal",
+        })
+        EQUIP_CLASSES = frozenset({
+            "IfcElectricDistributionBoard", "IfcUnitaryEquipment",
+            "IfcChiller", "IfcPump", "IfcFan",
+            "IfcCoolingTower", "IfcBoiler", "IfcTransformer", "IfcSwitchgear",
+        })
+        MINOR_OBS_CLASSES = frozenset({"IfcFurniture", "IfcFurnishingElement", "IfcFireSuppressionTerminal"})
         geom_settings = _ifc_geom.settings()
         try:
             geom_settings.set(geom_settings.USE_WORLD_COORDS, True)
@@ -1612,18 +1656,21 @@ else:
         building_boxes_2d = []
         mep_boxes_3d = []
         obs_boxes_3d = []
+        equip_boxes_3d = []
         def _prod_prio(p):
             cls = p.is_a()
             if cls == "IfcBuilding":
                 return 0
             if cls in MEP_CLASSES:
                 return 1
-            if cls in OBS_CLASSES:
+            if (cls in OBS_CLASSES and cls not in MINOR_OBS_CLASSES) or cls in EQUIP_CLASSES:
                 return 2
-            return 3
+            if cls in MINOR_OBS_CLASSES:
+                return 3
+            return 4
         products = sorted(model.by_type("IfcProduct"), key=_prod_prio)
         for elem in products:
-            if geom_checked >= 300 or (time.monotonic() - t0) >= 10.0:
+            if geom_checked >= 500 or (time.monotonic() - t0) >= 10.0:
                 break
             ecls = elem.is_a()
             if ecls in SKIP_GEOM_CLASSES:
@@ -1666,9 +1713,13 @@ else:
                         building_boxes_3d.append([ename, bx0, by0, bz0, bx1, by1, bz1])
                         building_boxes_2d.append([ename, bx0, by0, bx1, by1])
                     elif ecls in MEP_CLASSES:
-                        mep_boxes_3d.append([ecls, ename, bx0, by0, bz0, bx1, by1, bz1])
+                        ot = str(getattr(elem, "ObjectType", None) or "").strip().lower()
+                        svc_key = f"{ecls}:{ot}" if (ecls in ("IfcFlowSegment", "IfcDistributionFlowElement") and ot) else ecls
+                        mep_boxes_3d.append([svc_key, ecls, ename, bx0, by0, bz0, bx1, by1, bz1])
                     elif ecls in OBS_CLASSES:
                         obs_boxes_3d.append([ename, bx0, by0, bz0, bx1, by1, bz1])
+                    elif ecls in EQUIP_CLASSES:
+                        equip_boxes_3d.append([ename, bx0, by0, bz0, bx1, by1, bz1])
             except Exception as g_exc:
                 geom_failures.append(f"{ecls} {ename!r}: {str(g_exc)[:100]}")
         geom_res = {
@@ -1682,6 +1733,7 @@ else:
             "building_boxes_2d": building_boxes_2d,
             "mep_boxes_3d": mep_boxes_3d,
             "obs_boxes_3d": obs_boxes_3d,
+            "equip_boxes_3d": equip_boxes_3d,
         }
     except ImportError:
         pass
@@ -1843,7 +1895,18 @@ _emit({"ran": True, "info": info, "defects": defects, "warnings": warnings, "geo
                         "IfcCableSegment", "IfcFlowSegment", "IfcDistributionFlowElement",
                     })
                     OBS_CLASSES = frozenset({
-                        "IfcColumn", "IfcBeam", "IfcSlab", "IfcWall", "IfcWallStandardCase", "IfcFurniture",
+                        "IfcColumn", "IfcBeam", "IfcSlab", "IfcWall", "IfcWallStandardCase",
+                        "IfcMember", "IfcPlate", "IfcRoof", "IfcStair", "IfcRamp",
+                        "IfcFooting", "IfcCurtainWall", "IfcCovering",
+                        "IfcFurniture", "IfcFurnishingElement", "IfcFireSuppressionTerminal",
+                    })
+                    EQUIP_CLASSES = frozenset({
+                        "IfcElectricDistributionBoard", "IfcUnitaryEquipment",
+                        "IfcChiller", "IfcPump", "IfcFan",
+                        "IfcCoolingTower", "IfcBoiler", "IfcTransformer", "IfcSwitchgear",
+                    })
+                    MINOR_OBS_CLASSES = frozenset({
+                        "IfcFurniture", "IfcFurnishingElement", "IfcFireSuppressionTerminal",
                     })
                     geom_settings = _ifc_geom.settings()
                     try:
@@ -1863,18 +1926,21 @@ _emit({"ran": True, "info": info, "defects": defects, "warnings": warnings, "geo
                     building_boxes_2d = []
                     mep_boxes_3d = []
                     obs_boxes_3d = []
+                    equip_boxes_3d = []
                     def _prod_prio(p):
                         cls = p.is_a()
                         if cls == "IfcBuilding":
                             return 0
                         if cls in MEP_CLASSES:
                             return 1
-                        if cls in OBS_CLASSES:
+                        if (cls in OBS_CLASSES and cls not in MINOR_OBS_CLASSES) or cls in EQUIP_CLASSES:
                             return 2
-                        return 3
+                        if cls in MINOR_OBS_CLASSES:
+                            return 3
+                        return 4
                     products = sorted(model.by_type("IfcProduct"), key=_prod_prio)
                     for elem in products:
-                        if geom_checked >= 300 or (time.monotonic() - t0) >= 10.0:
+                        if geom_checked >= 500 or (time.monotonic() - t0) >= 10.0:
                             break
                         ecls = elem.is_a()
                         if ecls in SKIP_GEOM_CLASSES:
@@ -1920,9 +1986,13 @@ _emit({"ran": True, "info": info, "defects": defects, "warnings": warnings, "geo
                                     building_boxes_3d.append((ename, bx0, by0, bz0, bx1, by1, bz1))
                                     building_boxes_2d.append((ename, bx0, by0, bx1, by1))
                                 elif ecls in MEP_CLASSES:
-                                    mep_boxes_3d.append((ecls, ename, bx0, by0, bz0, bx1, by1, bz1))
+                                    ot = str(getattr(elem, "ObjectType", None) or "").strip().lower()
+                                    svc_key = f"{ecls}:{ot}" if (ecls in ("IfcFlowSegment", "IfcDistributionFlowElement") and ot) else ecls
+                                    mep_boxes_3d.append((svc_key, ecls, ename, bx0, by0, bz0, bx1, by1, bz1))
                                 elif ecls in OBS_CLASSES:
                                     obs_boxes_3d.append((ename, bx0, by0, bz0, bx1, by1, bz1))
+                                elif ecls in EQUIP_CLASSES:
+                                    equip_boxes_3d.append((ename, bx0, by0, bz0, bx1, by1, bz1))
                         except Exception as g_exc:
                             geom_failures.append(f"{ecls} '{ename}': {str(g_exc)[:100]}")
                     geom_res = {
@@ -1936,6 +2006,7 @@ _emit({"ran": True, "info": info, "defects": defects, "warnings": warnings, "geo
                         "building_boxes_2d": building_boxes_2d,
                         "mep_boxes_3d": mep_boxes_3d,
                         "obs_boxes_3d": obs_boxes_3d,
+                        "equip_boxes_3d": equip_boxes_3d,
                     }
                 except ImportError:
                     pass
@@ -1962,6 +2033,7 @@ _emit({"ran": True, "info": info, "defects": defects, "warnings": warnings, "geo
             building_boxes_2d = [tuple(x) for x in (geom_res.get("building_boxes_2d") or [])]
             mep_boxes_3d = [tuple(x) for x in (geom_res.get("mep_boxes_3d") or [])]
             obs_boxes_3d = [tuple(x) for x in (geom_res.get("obs_boxes_3d") or [])]
+            equip_boxes_3d = [tuple(x) for x in (geom_res.get("equip_boxes_3d") or [])]
             info["geom_checked"] = geom_checked
             info["geom_failures"] = len(geom_failures)
             if geom_checked >= 3 and g_has_verts:
@@ -1982,7 +2054,7 @@ _emit({"ran": True, "info": info, "defects": defects, "warnings": warnings, "geo
                 if len(mep_boxes_3d) >= 3 and max_extent >= 5.0:
                     max_mep_seg_len = max(
                         max(bx1 - bx0, by1 - by0, bz1 - bz0)
-                        for _mc, _mn, bx0, by0, bz0, bx1, by1, bz1 in mep_boxes_3d
+                        for _sk, _mc, _mn, bx0, by0, bz0, bx1, by1, bz1 in mep_boxes_3d
                     )
                     if 0.0 < max_mep_seg_len < 0.10:
                         add_defect(
@@ -2015,7 +2087,7 @@ _emit({"ran": True, "info": info, "defects": defects, "warnings": warnings, "geo
             if mep_boxes_3d and obs_boxes_3d:
                 clash_tol = 0.02
                 mep_clashes = []
-                for _mc, mn, mx0, my0, mz0, mx1, my1, mz1 in mep_boxes_3d:
+                for _sk, _mc, mn, mx0, my0, mz0, mx1, my1, mz1 in mep_boxes_3d:
                     for on, ox0, oy0, oz0, ox1, oy1, oz1 in obs_boxes_3d:
                         ox = min(mx1, ox1) - max(mx0, ox0)
                         oy = min(my1, oy1) - max(my0, oy0)
@@ -2032,26 +2104,46 @@ _emit({"ran": True, "info": info, "defects": defects, "warnings": warnings, "geo
                         "IFC_MEP_STRUCTURE_CLASH",
                         f"{len(mep_clashes)}+ 3D MEP-vs-structure/rack AABB clash(es): {', '.join(mep_clashes[:8])}",
                     )
+            if mep_boxes_3d and equip_boxes_3d:
+                clash_tol = 0.02
+                eq_overlaps = []
+                for _sk, _mc, mn, mx0, my0, mz0, mx1, my1, mz1 in mep_boxes_3d:
+                    for eq_n, ex0, ey0, ez0, ex1, ey1, ez1 in equip_boxes_3d:
+                        ox = min(mx1, ex1) - max(mx0, ex0)
+                        oy = min(my1, ey1) - max(my0, ey0)
+                        oz = min(mz1, ez1) - max(mz0, ez0)
+                        if ox > clash_tol and oy > clash_tol and oz > clash_tol:
+                            eq_overlaps.append(f"{mn} vs {eq_n}")
+                            if len(eq_overlaps) >= 8:
+                                break
+                    if len(eq_overlaps) >= 8:
+                        break
+                if eq_overlaps:
+                    add_warning(
+                        label,
+                        "IFC_MEP_EQUIPMENT_OVERLAP_WARNING",
+                        f"{len(eq_overlaps)}+ 3D MEP-vs-equipment AABB overlap(s) (verify intentional service hookup rather than accidental routing clash through equipment): {', '.join(eq_overlaps[:8])}",
+                    )
             if len(mep_boxes_3d) >= 2:
                 clash_tol = 0.02
                 xs_clashes = []
                 same_clashes = []
                 for mi in range(len(mep_boxes_3d)):
-                    c1, n1, ax0, ay0, az0, ax1, ay1, az1 = mep_boxes_3d[mi]
+                    s1, c1, n1, ax0, ay0, az0, ax1, ay1, az1 = mep_boxes_3d[mi]
                     for mj in range(mi + 1, len(mep_boxes_3d)):
-                        c2, n2, cx0, cy0, cz0, cx1, cy1, cz1 = mep_boxes_3d[mj]
-                        if c1 == c2 and len(same_clashes) >= 8:
+                        s2, c2, n2, cx0, cy0, cz0, cx1, cy1, cz1 = mep_boxes_3d[mj]
+                        if s1 == s2 and len(same_clashes) >= 8:
                             continue
-                        if c1 != c2 and len(xs_clashes) >= 8:
+                        if s1 != s2 and len(xs_clashes) >= 8:
                             continue
                         ox = min(ax1, cx1) - max(ax0, cx0)
                         oy = min(ay1, cy1) - max(ay0, cy0)
                         oz = min(az1, cz1) - max(az0, cz0)
                         if ox > clash_tol and oy > clash_tol and oz > clash_tol:
-                            if c1 == c2:
-                                same_clashes.append(f"{n1} x {n2} ({c1})")
+                            if s1 == s2:
+                                same_clashes.append(f"{n1} x {n2} ({s1})")
                             else:
-                                xs_clashes.append(f"{n1} ({c1}) vs {n2} ({c2})")
+                                xs_clashes.append(f"{n1} ({s1}) vs {n2} ({s2})")
                         if len(xs_clashes) >= 8 and len(same_clashes) >= 8:
                             break
                     if len(xs_clashes) >= 8 and len(same_clashes) >= 8:
@@ -2069,39 +2161,69 @@ _emit({"ran": True, "info": info, "defects": defects, "warnings": warnings, "geo
                         f"{len(same_clashes)}+ 3D same-service MEP-vs-MEP AABB overlap(s) (terminate branches cleanly at spine outer surface instead of penetrating through spine volume): {', '.join(same_clashes[:8])}",
                     )
             if len(mep_boxes_3d) >= 4:
-                by_cls = {}
+                by_svc = {}
                 for row in mep_boxes_3d:
-                    by_cls.setdefault(row[0], []).append(row)
+                    by_svc.setdefault(row[0], []).append(row)
                 isolated_segs = []
-                for ecls, grp in by_cls.items():
+                disconnected_svcs = []
+                for svc_key, grp in by_svc.items():
                     if len(grp) < 4:
                         continue
-                    for mi in range(len(grp)):
-                        _c1, n1, ax0, ay0, az0, ax1, ay1, az1 = grp[mi]
-                        d_min = float("inf")
-                        for mj in range(len(grp)):
-                            if mi == mj:
-                                continue
-                            _c2, _n2, cx0, cy0, cz0, cx1, cy1, cz1 = grp[mj]
+                    n_grp = len(grp)
+                    parent = list(range(n_grp))
+                    def _uf_find(x):
+                        while parent[x] != x:
+                            parent[x] = parent[parent[x]]
+                            x = parent[x]
+                        return x
+                    def _uf_union(a, b):
+                        ra, rb = _uf_find(a), _uf_find(b)
+                        if ra != rb:
+                            parent[rb] = ra
+                    min_dist_arr = [float("inf")] * n_grp
+                    pair_dists = []
+                    for mi in range(n_grp):
+                        _s1, _c1, _n1, ax0, ay0, az0, ax1, ay1, az1 = grp[mi]
+                        for mj in range(mi + 1, n_grp):
+                            _s2, _c2, _n2, cx0, cy0, cz0, cx1, cy1, cz1 = grp[mj]
                             dx = max(0.0, ax0 - cx1, cx0 - ax1)
                             dy = max(0.0, ay0 - cy1, cy0 - ay1)
                             dz = max(0.0, az0 - cz1, cz0 - az1)
                             dist = math.sqrt(dx * dx + dy * dy + dz * dz)
-                            if dist < d_min:
-                                d_min = dist
-                                if d_min <= 0.50:
-                                    break
-                        if d_min > 0.50:
-                            isolated_segs.append(f"{n1} ({ecls}, nearest={d_min:.2f}m)")
-                            if len(isolated_segs) >= 6:
-                                break
-                    if len(isolated_segs) >= 6:
-                        break
+                            if dist < min_dist_arr[mi]:
+                                min_dist_arr[mi] = dist
+                            if dist < min_dist_arr[mj]:
+                                min_dist_arr[mj] = dist
+                            if dist <= 0.50:
+                                _uf_union(mi, mj)
+                            else:
+                                pair_dists.append((dist, mi, mj))
+                    for mi in range(n_grp):
+                        if min_dist_arr[mi] > 0.50 and len(isolated_segs) < 6:
+                            isolated_segs.append(f"{grp[mi][2]} ({svc_key}, nearest={min_dist_arr[mi]:.2f}m)")
+                    comps = {}
+                    for mi in range(n_grp):
+                        comps.setdefault(_uf_find(mi), []).append(mi)
+                    if len(comps) >= 2 and len(disconnected_svcs) < 4:
+                        sizes = sorted((len(v) for v in comps.values()), reverse=True)
+                        min_gap = float("inf")
+                        for dist, mi, mj in pair_dists:
+                            if _uf_find(mi) != _uf_find(mj) and dist < min_gap:
+                                min_gap = dist
+                        disconnected_svcs.append(
+                            f"{svc_key} ({len(comps)} components, sizes={sizes[:6]}, min_gap={min_gap:.2f}m)"
+                        )
                 if isolated_segs:
                     add_warning(
                         label,
                         "IFC_MEP_ISOLATED_SEGMENT_WARNING",
                         f"{len(isolated_segs)}+ floating/isolated MEP segment(s) >0.50 m from nearest same-class neighbor (verify continuous routing from service entry to all consumers): {', '.join(isolated_segs[:6])}",
+                    )
+                if disconnected_svcs:
+                    add_warning(
+                        label,
+                        "IFC_MEP_DISCONNECTED_NETWORK_WARNING",
+                        f"MEP service network(s) split into multiple disconnected components (>0.50 m gap — verify continuous feed from service entry to every served row/equipment, ignoring legitimately separate supply/return loops): {', '.join(disconnected_svcs[:4])}",
                     )
         for ws in psv_jsons:
             try:
@@ -2477,6 +2599,125 @@ for af in active_facts[:40]:
         continue
     found_in = [label for label, txt in extracted_texts.items() if pat.search(txt)]
     report["fact_coverage"][f"{key}={val}"] = found_in
+
+# Cross-document check 4: active project source-document coverage on constraint registers.
+if register_texts and source_documents:
+    _ACTIVE_SRC_SKIP_RE = re.compile(
+        r"(?:/|^)(?:90_archive|archive|archived|superseded|obsolete|cancelled|canceled|old|library|reference_codes?)(?:/|_|-|\b)|(?:superseded|cancelled|canceled|obsolete)",
+        re.I,
+    )
+    _REG_SKIP_BASENAMES = frozenset({"readme.txt", "readme.md", "sha256sums", "task.md", "instruction.md"})
+    _GENERIC_TOKENS = frozenset({
+        "report", "data", "plan", "study", "schedule", "model", "file", "sheet", "table",
+        "extract", "document", "project", "general", "final", "blind",
+        "rev0", "rev1", "rev2", "rev3", "rev4", "rev5", "rev6", "rev7", "rev8", "rev9",
+        "reva", "revb", "revc", "revd",
+        "2020", "2021", "2022", "2023", "2024", "2025", "2026", "2027", "2028", "2029",
+    })
+    _DOC_CODE_RE = re.compile(
+        r"^([A-Za-z]{1,6}[-_]\d{2,6}(?:[-_][A-Za-z]?\d{1,6})*|[A-Za-z]{2,5}[-_][A-Za-z]{2,4}(?=[-_]))"
+    )
+    _CSI_SPEC_RE = re.compile(r"\b(\d{2})[_\s-](\d{2})[_\s-](\d{2})\b")
+
+    reg_corpus_raw = "\n".join(register_texts).lower()
+    reg_corpus_norm = re.sub(r"[_\-]+", " ", reg_corpus_raw)
+
+    # Filter active docs and bucket by (parent_dir, leading_alpha_prefix) to collapse homogeneous series
+    _active_filtered = []
+    for sp in source_documents:
+        sp_norm = str(sp or "").replace("\\", "/")
+        bn = os.path.basename(sp_norm)
+        bn_low = bn.lower()
+        ext = os.path.splitext(bn_low)[1]
+        if not bn or bn_low in _REG_SKIP_BASENAMES or ext in (".ply", ".keep"):
+            continue
+        if _ACTIVE_SRC_SKIP_RE.search(sp_norm):
+            continue
+        _active_filtered.append((sp_norm, bn, os.path.splitext(bn)[0]))
+
+    _dir_prefix_buckets = {}
+    for sp_norm, bn, stem in _active_filtered:
+        pdir = os.path.dirname(sp_norm)
+        m_pre = re.match(r"^([A-Za-z]+(?:_[A-Za-z]+)*?)(?:[_-][A-Za-z]?\d|[_-]\d)", stem)
+        pfx = m_pre.group(1) if m_pre else ""
+        key = (pdir, pfx.lower()) if pfx else (pdir, bn.lower())
+        _dir_prefix_buckets.setdefault(key, []).append((sp_norm, bn, stem, pfx))
+
+    def _stem_needles(bn, stem):
+        exact = {bn.lower(), stem.lower()}
+        stem_norm = re.sub(r"[_\-]+", " ", stem.lower()).strip()
+        if len(stem_norm) >= 4:
+            exact.add(stem_norm)
+        codes = set()
+        mc = _DOC_CODE_RE.match(stem)
+        if mc:
+            c_raw = mc.group(1).lower()
+            codes.add(c_raw)
+            codes.add(re.sub(r"[_\-]+", "-", c_raw))
+            codes.add(re.sub(r"[_\-]+", " ", c_raw))
+            codes.add(re.sub(r"[_\-]+", "_", c_raw))
+        for m_csi in _CSI_SPEC_RE.finditer(stem):
+            g1, g2, g3 = m_csi.groups()
+            codes.add(f"{g1} {g2} {g3}")
+            codes.add(f"{g1}_{g2}_{g3}")
+            codes.add(f"{g1}-{g2}-{g3}")
+        toks = []
+        for t in re.split(r"[^A-Za-z0-9]+", stem.lower()):
+            if len(t) >= 4 and t not in _GENERIC_TOKENS and t not in toks:
+                toks.append(t)
+        return exact, codes, toks
+
+    def _doc_is_cited(bn, stem):
+        exact, codes, toks = _stem_needles(bn, stem)
+        for ex in exact:
+            if ex and (ex in reg_corpus_raw or ex in reg_corpus_norm):
+                return True
+        for cd in codes:
+            if cd and len(cd) >= 4 and (cd in reg_corpus_raw or cd in reg_corpus_norm):
+                return True
+        if len(toks) >= 2:
+            hits = sum(1 for t in toks if t in reg_corpus_norm)
+            if hits >= 2:
+                return True
+        elif len(toks) == 1 and len(toks[0]) >= 8 and toks[0] in reg_corpus_norm:
+            return True
+        return False
+
+    active_groups = []
+    cited_groups = []
+    uncited_labels = []
+    for (pdir, _k), items in sorted(_dir_prefix_buckets.items()):
+        if len(items) >= 5 and items[0][3]:
+            pfx = items[0][3]
+            dname = os.path.basename(pdir)
+            g_label = f"{dname}/{pfx}_* ({len(items)} files)" if dname else f"{pfx}_* ({len(items)} files)"
+            pfx_norm = re.sub(r"[_\-]+", " ", pfx.lower()).strip()
+            is_cit = (len(pfx_norm) >= 4 and pfx_norm in reg_corpus_norm) or any(
+                _doc_is_cited(bn, stem) for _sp, bn, stem, _pf in items
+            )
+            active_groups.append(g_label)
+            if is_cit:
+                cited_groups.append(g_label)
+            else:
+                uncited_labels.append(g_label)
+        else:
+            for _sp, bn, stem, _pf in items:
+                active_groups.append(bn)
+                if _doc_is_cited(bn, stem):
+                    cited_groups.append(bn)
+                else:
+                    uncited_labels.append(bn)
+
+    if (
+        len(active_groups) >= 4
+        and len(cited_groups) < 0.5 * len(active_groups)
+        and len(uncited_labels) >= 3
+    ):
+        add_warning(
+            "(constraint_registers)",
+            "REGISTER_UNCITED_SOURCES_WARNING",
+            f"Constraint register(s) cite only {len(cited_groups)}/{len(active_groups)} active project source document(s); uncited active file(s): {', '.join(uncited_labels[:12])}. Inspect each uncited active document (surveys, addenda, RFIs, vendor data, drawings) for missing governing limits — ignore archived/superseded files.",
+        )
 
 print(json.dumps(report))
 """
@@ -2909,10 +3150,22 @@ def audit_ifc_bytes_locally(data: bytes, label: str) -> dict[str, Any]:
           "IfcCableSegment", "IfcFlowSegment", "IfcDistributionFlowElement",
       })
       obs_classes = frozenset({
-          "IfcColumn", "IfcBeam", "IfcSlab", "IfcWall", "IfcWallStandardCase", "IfcFurniture",
+          "IfcColumn", "IfcBeam", "IfcSlab", "IfcWall", "IfcWallStandardCase",
+          "IfcMember", "IfcPlate", "IfcRoof", "IfcStair", "IfcRamp",
+          "IfcFooting", "IfcCurtainWall", "IfcCovering",
+          "IfcFurniture", "IfcFurnishingElement", "IfcFireSuppressionTerminal",
       })
-      mep_boxes_3d: list[tuple[str, str, float, float, float, float, float, float]] = []
+      equip_classes = frozenset({
+          "IfcElectricDistributionBoard", "IfcUnitaryEquipment",
+          "IfcChiller", "IfcPump", "IfcFan",
+          "IfcCoolingTower", "IfcBoiler", "IfcTransformer", "IfcSwitchgear",
+      })
+      minor_obs_classes = frozenset({
+          "IfcFurniture", "IfcFurnishingElement", "IfcFireSuppressionTerminal",
+      })
+      mep_boxes_3d: list[tuple[str, str, str, float, float, float, float, float, float]] = []
       obs_boxes_3d: list[tuple[str, float, float, float, float, float, float]] = []
+      equip_boxes_3d: list[tuple[str, float, float, float, float, float, float]] = []
       length_prefix: Any = "__UNSET__"
       try:
         for si_u in model.by_type("IfcSIUnit"):
@@ -2965,13 +3218,15 @@ def audit_ifc_bytes_locally(data: bytes, label: str) -> dict[str, Any]:
           return 0
         if cls in mep_classes:
           return 1
-        if cls in obs_classes:
+        if (cls in obs_classes and cls not in minor_obs_classes) or cls in equip_classes:
           return 2
-        return 3
+        if cls in minor_obs_classes:
+          return 3
+        return 4
 
       products = sorted(model.by_type("IfcProduct"), key=_prod_prio)
       for elem in products:
-        if geom_checked >= 300 or (time.monotonic() - t0) >= 10.0:
+        if geom_checked >= 500 or (time.monotonic() - t0) >= 10.0:
           break
         ecls = elem.is_a()
         if ecls in skip_classes:
@@ -3023,9 +3278,13 @@ def audit_ifc_bytes_locally(data: bytes, label: str) -> dict[str, Any]:
               building_boxes_3d.append((ename, bx0, by0, bz0, bx1, by1, bz1))
               building_boxes_2d.append((ename, bx0, by0, bx1, by1))
             elif ecls in mep_classes:
-              mep_boxes_3d.append((ecls, ename, bx0, by0, bz0, bx1, by1, bz1))
+              ot = str(getattr(elem, "ObjectType", None) or "").strip().lower()
+              svc_key = f"{ecls}:{ot}" if (ecls in ("IfcFlowSegment", "IfcDistributionFlowElement") and ot) else ecls
+              mep_boxes_3d.append((svc_key, ecls, ename, bx0, by0, bz0, bx1, by1, bz1))
             elif ecls in obs_classes:
               obs_boxes_3d.append((ename, bx0, by0, bz0, bx1, by1, bz1))
+            elif ecls in equip_classes:
+              equip_boxes_3d.append((ename, bx0, by0, bz0, bx1, by1, bz1))
         except Exception as g_exc:  # pylint: disable=broad-exception-caught
           geom_failures.append(f"{ecls} '{ename}': {str(g_exc)[:100]}")
       details["geom_checked"] = geom_checked
@@ -3058,7 +3317,7 @@ def audit_ifc_bytes_locally(data: bytes, label: str) -> dict[str, Any]:
         if len(mep_boxes_3d) >= 3 and max_extent >= 5.0:
           max_mep_seg_len = max(
               max(bx1 - bx0, by1 - by0, bz1 - bz0)
-              for _mc, _mn, bx0, by0, bz0, bx1, by1, bz1 in mep_boxes_3d
+              for _sk, _mc, _mn, bx0, by0, bz0, bx1, by1, bz1 in mep_boxes_3d
           )
           if 0.0 < max_mep_seg_len < 0.10:
             _add_defect(
@@ -3096,7 +3355,7 @@ def audit_ifc_bytes_locally(data: bytes, label: str) -> dict[str, Any]:
       if mep_boxes_3d and obs_boxes_3d:
         clash_tol = 0.02
         mep_clashes: list[str] = []
-        for _mc, mn, mx0, my0, mz0, mx1, my1, mz1 in mep_boxes_3d:
+        for _sk, _mc, mn, mx0, my0, mz0, mx1, my1, mz1 in mep_boxes_3d:
           for on, ox0, oy0, oz0, ox1, oy1, oz1 in obs_boxes_3d:
             ox = min(mx1, ox1) - max(mx0, ox0)
             oy = min(my1, oy1) - max(my0, oy0)
@@ -3113,26 +3372,46 @@ def audit_ifc_bytes_locally(data: bytes, label: str) -> dict[str, Any]:
               "IFC_MEP_STRUCTURE_CLASH",
               f"{len(mep_clashes)}+ 3D MEP-vs-structure/rack AABB clash(es): {', '.join(mep_clashes[:8])}",
           )
+      if mep_boxes_3d and equip_boxes_3d:
+        clash_tol = 0.02
+        eq_overlaps: list[str] = []
+        for _sk, _mc, mn, mx0, my0, mz0, mx1, my1, mz1 in mep_boxes_3d:
+          for eq_n, ex0, ey0, ez0, ex1, ey1, ez1 in equip_boxes_3d:
+            ox = min(mx1, ex1) - max(mx0, ex0)
+            oy = min(my1, ey1) - max(my0, ey0)
+            oz = min(mz1, ez1) - max(mz0, ez0)
+            if ox > clash_tol and oy > clash_tol and oz > clash_tol:
+              eq_overlaps.append(f"{mn} vs {eq_n}")
+              if len(eq_overlaps) >= 8:
+                break
+          if len(eq_overlaps) >= 8:
+            break
+        if eq_overlaps:
+          _add_warning(
+              label,
+              "IFC_MEP_EQUIPMENT_OVERLAP_WARNING",
+              f"{len(eq_overlaps)}+ 3D MEP-vs-equipment AABB overlap(s) (verify intentional service hookup rather than accidental routing clash through equipment): {', '.join(eq_overlaps[:8])}",
+          )
       if len(mep_boxes_3d) >= 2:
         clash_tol = 0.02
         xs_clashes: list[str] = []
         same_clashes: list[str] = []
         for mi in range(len(mep_boxes_3d)):
-          c1, n1, ax0, ay0, az0, ax1, ay1, az1 = mep_boxes_3d[mi]
+          s1, c1, n1, ax0, ay0, az0, ax1, ay1, az1 = mep_boxes_3d[mi]
           for mj in range(mi + 1, len(mep_boxes_3d)):
-            c2, n2, cx0, cy0, cz0, cx1, cy1, cz1 = mep_boxes_3d[mj]
-            if c1 == c2 and len(same_clashes) >= 8:
+            s2, c2, n2, cx0, cy0, cz0, cx1, cy1, cz1 = mep_boxes_3d[mj]
+            if s1 == s2 and len(same_clashes) >= 8:
               continue
-            if c1 != c2 and len(xs_clashes) >= 8:
+            if s1 != s2 and len(xs_clashes) >= 8:
               continue
             ox = min(ax1, cx1) - max(ax0, cx0)
             oy = min(ay1, cy1) - max(ay0, cy0)
             oz = min(az1, cz1) - max(az0, cz0)
             if ox > clash_tol and oy > clash_tol and oz > clash_tol:
-              if c1 == c2:
-                same_clashes.append(f"{n1} x {n2} ({c1})")
+              if s1 == s2:
+                same_clashes.append(f"{n1} x {n2} ({s1})")
               else:
-                xs_clashes.append(f"{n1} ({c1}) vs {n2} ({c2})")
+                xs_clashes.append(f"{n1} ({s1}) vs {n2} ({s2})")
             if len(xs_clashes) >= 8 and len(same_clashes) >= 8:
               break
           if len(xs_clashes) >= 8 and len(same_clashes) >= 8:
@@ -3152,39 +3431,72 @@ def audit_ifc_bytes_locally(data: bytes, label: str) -> dict[str, Any]:
       if len(mep_boxes_3d) >= 4:
         import math as _math  # pylint: disable=import-outside-toplevel
 
-        by_cls: dict[str, list[tuple[str, str, float, float, float, float, float, float]]] = {}
+        by_svc: dict[str, list[tuple[str, str, str, float, float, float, float, float, float]]] = {}
         for row in mep_boxes_3d:
-          by_cls.setdefault(row[0], []).append(row)
+          by_svc.setdefault(row[0], []).append(row)
         isolated_segs: list[str] = []
-        for ecls, grp in by_cls.items():
+        disconnected_svcs: list[str] = []
+        for svc_key, grp in by_svc.items():
           if len(grp) < 4:
             continue
-          for mi in range(len(grp)):
-            _c1, n1, ax0, ay0, az0, ax1, ay1, az1 = grp[mi]
-            d_min = float("inf")
-            for mj in range(len(grp)):
-              if mi == mj:
-                continue
-              _c2, _n2, cx0, cy0, cz0, cx1, cy1, cz1 = grp[mj]
+          n_grp = len(grp)
+          parent = list(range(n_grp))
+
+          def _uf_find(x: int) -> int:
+            while parent[x] != x:
+              parent[x] = parent[parent[x]]
+              x = parent[x]
+            return x
+
+          def _uf_union(a: int, b: int) -> None:
+            ra, rb = _uf_find(a), _uf_find(b)
+            if ra != rb:
+              parent[rb] = ra
+
+          min_dist_arr = [float("inf")] * n_grp
+          pair_dists: list[tuple[float, int, int]] = []
+          for mi in range(n_grp):
+            _s1, _c1, _n1, ax0, ay0, az0, ax1, ay1, az1 = grp[mi]
+            for mj in range(mi + 1, n_grp):
+              _s2, _c2, _n2, cx0, cy0, cz0, cx1, cy1, cz1 = grp[mj]
               dx = max(0.0, ax0 - cx1, cx0 - ax1)
               dy = max(0.0, ay0 - cy1, cy0 - ay1)
               dz = max(0.0, az0 - cz1, cz0 - az1)
               dist = _math.sqrt(dx * dx + dy * dy + dz * dz)
-              if dist < d_min:
-                d_min = dist
-                if d_min <= 0.50:
-                  break
-            if d_min > 0.50:
-              isolated_segs.append(f"{n1} ({ecls}, nearest={d_min:.2f}m)")
-              if len(isolated_segs) >= 6:
-                break
-          if len(isolated_segs) >= 6:
-            break
+              if dist < min_dist_arr[mi]:
+                min_dist_arr[mi] = dist
+              if dist < min_dist_arr[mj]:
+                min_dist_arr[mj] = dist
+              if dist <= 0.50:
+                _uf_union(mi, mj)
+              else:
+                pair_dists.append((dist, mi, mj))
+          for mi in range(n_grp):
+            if min_dist_arr[mi] > 0.50 and len(isolated_segs) < 6:
+              isolated_segs.append(f"{grp[mi][2]} ({svc_key}, nearest={min_dist_arr[mi]:.2f}m)")
+          comps: dict[int, list[int]] = {}
+          for mi in range(n_grp):
+            comps.setdefault(_uf_find(mi), []).append(mi)
+          if len(comps) >= 2 and len(disconnected_svcs) < 4:
+            sizes = sorted((len(v) for v in comps.values()), reverse=True)
+            min_gap = float("inf")
+            for dist, mi, mj in pair_dists:
+              if _uf_find(mi) != _uf_find(mj) and dist < min_gap:
+                min_gap = dist
+            disconnected_svcs.append(
+                f"{svc_key} ({len(comps)} components, sizes={sizes[:6]}, min_gap={min_gap:.2f}m)"
+            )
         if isolated_segs:
           _add_warning(
               label,
               "IFC_MEP_ISOLATED_SEGMENT_WARNING",
               f"{len(isolated_segs)}+ floating/isolated MEP segment(s) >0.50 m from nearest same-class neighbor (verify continuous routing from service entry to all consumers): {', '.join(isolated_segs[:6])}",
+          )
+        if disconnected_svcs:
+          _add_warning(
+              label,
+              "IFC_MEP_DISCONNECTED_NETWORK_WARNING",
+              f"MEP service network(s) split into multiple disconnected components (>0.50 m gap — verify continuous feed from service entry to every served row/equipment, ignoring legitimately separate supply/return loops): {', '.join(disconnected_svcs[:4])}",
           )
     except ImportError:
       pass
@@ -3333,6 +3645,7 @@ def build_audit_command(
     superseded: list[dict[str, Any]] | None = None,
     stale_facts: list[dict[str, Any]] | None = None,
     template_schemas: dict[str, Any] | None = None,
+    source_documents: list[str] | None = None,
 ) -> str:
   """Returns a safe bash command executing the deterministic reopened-file auditor."""
   payload = {
@@ -3341,6 +3654,7 @@ def build_audit_command(
       "superseded": superseded or [],
       "stale_facts": stale_facts or [],
       "template_schemas": template_schemas or {},
+      "source_documents": source_documents or [],
   }
   return _python_exec_cmd(_AUDIT_PY, payload_obj=payload)
 
