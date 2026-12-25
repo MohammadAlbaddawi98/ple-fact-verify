@@ -1629,7 +1629,7 @@ else:
         OBS_CLASSES = frozenset({
             "IfcColumn", "IfcBeam", "IfcSlab", "IfcWall", "IfcWallStandardCase",
             "IfcMember", "IfcPlate", "IfcRoof", "IfcStair", "IfcRamp",
-            "IfcFooting", "IfcCurtainWall", "IfcCovering",
+            "IfcFooting", "IfcCurtainWall",
             "IfcFurniture", "IfcFurnishingElement", "IfcFireSuppressionTerminal",
         })
         EQUIP_CLASSES = frozenset({
@@ -1897,7 +1897,7 @@ _emit({"ran": True, "info": info, "defects": defects, "warnings": warnings, "geo
                     OBS_CLASSES = frozenset({
                         "IfcColumn", "IfcBeam", "IfcSlab", "IfcWall", "IfcWallStandardCase",
                         "IfcMember", "IfcPlate", "IfcRoof", "IfcStair", "IfcRamp",
-                        "IfcFooting", "IfcCurtainWall", "IfcCovering",
+                        "IfcFooting", "IfcCurtainWall",
                         "IfcFurniture", "IfcFurnishingElement", "IfcFireSuppressionTerminal",
                     })
                     EQUIP_CLASSES = frozenset({
@@ -3152,7 +3152,7 @@ def audit_ifc_bytes_locally(data: bytes, label: str) -> dict[str, Any]:
       obs_classes = frozenset({
           "IfcColumn", "IfcBeam", "IfcSlab", "IfcWall", "IfcWallStandardCase",
           "IfcMember", "IfcPlate", "IfcRoof", "IfcStair", "IfcRamp",
-          "IfcFooting", "IfcCurtainWall", "IfcCovering",
+          "IfcFooting", "IfcCurtainWall",
           "IfcFurniture", "IfcFurnishingElement", "IfcFireSuppressionTerminal",
       })
       equip_classes = frozenset({
