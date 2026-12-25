@@ -1317,6 +1317,9 @@ def audit_ifc(path, label):
                 t0 = time.monotonic()
                 geom_checked = 0
                 geom_failures = []
+                g_min = [float("inf"), float("inf"), float("inf")]
+                g_max = [float("-inf"), float("-inf"), float("-inf")]
+                g_has_verts = False
                 for elem in model.by_type("IfcProduct"):
                     if geom_checked >= 120 or (time.monotonic() - t0) >= 10.0:
                         break
@@ -1345,19 +1348,49 @@ def audit_ifc(path, label):
                         verts = getattr(geom, "verts", None)
                         if verts is None or len(verts) == 0:
                             geom_failures.append(f"{elem.is_a()} '{ename}': empty tessellation")
-                        elif elem.is_a("IfcBuilding") and len(verts) >= 3:
+                        elif len(verts) >= 3:
                             xs = verts[0::3]
                             ys = verts[1::3]
                             zs = verts[2::3]
                             bx0, bx1 = min(xs), max(xs)
                             by0, by1 = min(ys), max(ys)
                             bz0, bz1 = min(zs), max(zs)
-                            building_boxes_3d.append((ename, bx0, by0, bz0, bx1, by1, bz1))
-                            building_boxes_2d.append((ename, bx0, by0, bx1, by1))
+                            if bx0 < g_min[0]: g_min[0] = bx0
+                            if by0 < g_min[1]: g_min[1] = by0
+                            if bz0 < g_min[2]: g_min[2] = bz0
+                            if bx1 > g_max[0]: g_max[0] = bx1
+                            if by1 > g_max[1]: g_max[1] = by1
+                            if bz1 > g_max[2]: g_max[2] = bz1
+                            g_has_verts = True
+                            if elem.is_a("IfcBuilding"):
+                                building_boxes_3d.append((ename, bx0, by0, bz0, bx1, by1, bz1))
+                                building_boxes_2d.append((ename, bx0, by0, bx1, by1))
                     except Exception as g_exc:
                         geom_failures.append(f"{elem.is_a()} '{ename}': {str(g_exc)[:100]}")
                 info["geom_checked"] = geom_checked
                 info["geom_failures"] = len(geom_failures)
+                if geom_checked >= 3 and g_has_verts:
+                    max_extent = max(g_max[0] - g_min[0], g_max[1] - g_min[1], g_max[2] - g_min[2])
+                    info["scene_extent"] = round(max_extent, 3)
+                    try:
+                        for si_u in model.by_type("IfcSIUnit"):
+                            if getattr(si_u, "UnitType", None) == "LENGTHUNIT" and getattr(si_u, "Name", None) == "METRE":
+                                prefix = getattr(si_u, "Prefix", None)
+                                if prefix == "MILLI" and 0.0 < max_extent < 100.0:
+                                    add_defect(
+                                        label,
+                                        "IFC_UNIT_SCALE_MISMATCH",
+                                        f"IFC declares MILLI-metre (mm) LENGTHUNIT, yet total 3D product extent is only {max_extent:.2f} mm ({max_extent / 1000.0:.4f} m) — coordinates appear to be in metres instead of millimetres (1000x unit mismatch); match coordinate magnitudes to IfcSIUnit or set Prefix=None for metres.",
+                                    )
+                                elif prefix is None and max_extent > 50000.0:
+                                    add_warning(
+                                        label,
+                                        "IFC_UNIT_SCALE_SUSPECT",
+                                        f"IFC declares metre LENGTHUNIT (Prefix=None), yet total 3D product extent is {max_extent:.1f} m (>50 km) — verify coordinates are not in millimetres.",
+                                    )
+                                break
+                    except Exception:
+                        pass
                 if geom_failures:
                     add_defect(
                         label,
@@ -2193,6 +2226,9 @@ def audit_ifc_bytes_locally(data: bytes, label: str) -> dict[str, Any]:
       t0 = time.monotonic()
       geom_checked = 0
       geom_failures: list[str] = []
+      g_min = [float("inf"), float("inf"), float("inf")]
+      g_max = [float("-inf"), float("-inf"), float("-inf")]
+      g_has_verts = False
       for elem in model.by_type("IfcProduct"):
         if geom_checked >= 120 or (time.monotonic() - t0) >= 10.0:
           break
@@ -2221,19 +2257,67 @@ def audit_ifc_bytes_locally(data: bytes, label: str) -> dict[str, Any]:
           verts = getattr(geom, "verts", None)
           if verts is None or len(verts) == 0:
             geom_failures.append(f"{elem.is_a()} '{ename}': empty tessellation")
-          elif elem.is_a("IfcBuilding") and len(verts) >= 3:
+          elif len(verts) >= 3:
             xs = verts[0::3]
             ys = verts[1::3]
             zs = verts[2::3]
             bx0, bx1 = min(xs), max(xs)
             by0, by1 = min(ys), max(ys)
             bz0, bz1 = min(zs), max(zs)
-            building_boxes_3d.append((ename, bx0, by0, bz0, bx1, by1, bz1))
-            building_boxes_2d.append((ename, bx0, by0, bx1, by1))
+            if bx0 < g_min[0]:
+              g_min[0] = bx0
+            if by0 < g_min[1]:
+              g_min[1] = by0
+            if bz0 < g_min[2]:
+              g_min[2] = bz0
+            if bx1 > g_max[0]:
+              g_max[0] = bx1
+            if by1 > g_max[1]:
+              g_max[1] = by1
+            if bz1 > g_max[2]:
+              g_max[2] = bz1
+            g_has_verts = True
+            if elem.is_a("IfcBuilding"):
+              building_boxes_3d.append((ename, bx0, by0, bz0, bx1, by1, bz1))
+              building_boxes_2d.append((ename, bx0, by0, bx1, by1))
         except Exception as g_exc:  # pylint: disable=broad-exception-caught
           geom_failures.append(f"{elem.is_a()} '{ename}': {str(g_exc)[:100]}")
       details["geom_checked"] = geom_checked
       details["geom_failures"] = len(geom_failures)
+      if geom_checked >= 3 and g_has_verts:
+        max_extent = max(g_max[0] - g_min[0], g_max[1] - g_min[1], g_max[2] - g_min[2])
+        details["scene_extent"] = round(max_extent, 3)
+        try:
+          for si_u in model.by_type("IfcSIUnit"):
+            if (
+                getattr(si_u, "UnitType", None) == "LENGTHUNIT"
+                and getattr(si_u, "Name", None) == "METRE"
+            ):
+              prefix = getattr(si_u, "Prefix", None)
+              if prefix == "MILLI" and 0.0 < max_extent < 100.0:
+                _add_defect(
+                    label,
+                    "IFC_UNIT_SCALE_MISMATCH",
+                    (
+                        f"IFC declares MILLI-metre (mm) LENGTHUNIT, yet total 3D product extent is"
+                        f" only {max_extent:.2f} mm ({max_extent / 1000.0:.4f} m) — coordinates"
+                        " appear to be in metres instead of millimetres (1000x unit mismatch);"
+                        " match coordinate magnitudes to IfcSIUnit or set Prefix=None for metres."
+                    ),
+                )
+              elif prefix is None and max_extent > 50000.0:
+                _add_warning(
+                    label,
+                    "IFC_UNIT_SCALE_SUSPECT",
+                    (
+                        f"IFC declares metre LENGTHUNIT (Prefix=None), yet total 3D product extent"
+                        f" is {max_extent:.1f} m (>50 km) — verify coordinates are not in"
+                        " millimetres."
+                    ),
+                )
+              break
+        except Exception:  # pylint: disable=broad-exception-caught
+          pass
       if geom_failures:
         _add_defect(
             label,
