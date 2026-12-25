@@ -1043,34 +1043,29 @@ def audit_py(path, label):
             and not re.search(r"\b(rmtree|os\.remove|os\.unlink|subprocess\.|os\.system)\b", src)
         ):
             gen_ext = ".ifc" if "ifcopenshell" in src else ".dxf"
-            tmp_out = ""
             try:
-                fd, tmp_out = tempfile.mkstemp(prefix="ple_gen_", suffix=gen_ext, dir="/tmp" if os.path.isdir("/tmp") else None)
-                os.close(fd)
-                try:
-                    os.unlink(tmp_out)
-                except OSError:
-                    pass
-                cwd = os.path.dirname(os.path.abspath(path)) or None
-                proc = subprocess.run(
-                    [sys.executable, path, tmp_out],
-                    cwd=cwd,
-                    capture_output=True,
-                    text=True,
-                    timeout=25,
-                )
-                if proc.returncode != 0:
-                    err_tail = (proc.stderr or proc.stdout or "").strip()[-240:]
-                    add_defect(
-                        label,
-                        "PYTHON_GENERATOR_EXEC_ERROR",
-                        f"Generator script exited rc={proc.returncode}: {err_tail}",
+                with tempfile.TemporaryDirectory(prefix="ple_gen_") as td:
+                    os.makedirs(os.path.join(td, "output"), exist_ok=True)
+                    tmp_out = os.path.join(td, "generated" + gen_ext)
+                    proc = subprocess.run(
+                        [sys.executable, path, tmp_out],
+                        cwd=td,
+                        capture_output=True,
+                        text=True,
+                        timeout=25,
                     )
-                elif os.path.isfile(tmp_out) and os.path.getsize(tmp_out) > 0:
-                    if gen_ext == ".ifc":
-                        info["generated_audit"] = audit_ifc(tmp_out, f"{label}::generated.ifc")
-                    else:
-                        info["generated_audit"] = audit_dxf(tmp_out, f"{label}::generated.dxf")
+                    if proc.returncode != 0:
+                        err_tail = (proc.stderr or proc.stdout or "").strip()[-240:]
+                        add_defect(
+                            label,
+                            "PYTHON_GENERATOR_EXEC_ERROR",
+                            f"Generator script exited rc={proc.returncode}: {err_tail}",
+                        )
+                    elif os.path.isfile(tmp_out) and os.path.getsize(tmp_out) > 0:
+                        if gen_ext == ".ifc":
+                            info["generated_audit"] = audit_ifc(tmp_out, f"{label}::generated.ifc")
+                        else:
+                            info["generated_audit"] = audit_dxf(tmp_out, f"{label}::generated.dxf")
             except subprocess.TimeoutExpired:
                 add_defect(
                     label,
@@ -1079,13 +1074,6 @@ def audit_py(path, label):
                 )
             except Exception as g_exc:
                 add_warning(label, "PYTHON_GENERATOR_AUDIT_SKIPPED", f"Could not execute generator: {str(g_exc)[:160]}")
-            finally:
-                if tmp_out:
-                    try:
-                        if os.path.exists(tmp_out):
-                            os.unlink(tmp_out)
-                    except OSError:
-                        pass
         return info
     except SyntaxError as exc:
         add_defect(label, "PYTHON_SYNTAX_ERROR", f"Syntax error line {exc.lineno}: {exc.msg}")
@@ -1443,7 +1431,7 @@ def audit_ifc(path, label):
                                 building_boxes_3d.append((ename, bx0, by0, bz0, bx1, by1, bz1))
                                 building_boxes_2d.append((ename, bx0, by0, bx1, by1))
                             elif ecls in MEP_CLASSES:
-                                mep_boxes_3d.append((ename, bx0, by0, bz0, bx1, by1, bz1))
+                                mep_boxes_3d.append((ecls, ename, bx0, by0, bz0, bx1, by1, bz1))
                             elif ecls in OBS_CLASSES:
                                 obs_boxes_3d.append((ename, bx0, by0, bz0, bx1, by1, bz1))
                     except Exception as g_exc:
@@ -1459,11 +1447,11 @@ def audit_ifc(path, label):
                             "IFC_UNIT_SCALE_MISMATCH",
                             f"IFC declares MILLI-metre (mm) LENGTHUNIT, yet total 3D product extent is only {max_extent:.2f} mm ({max_extent / 1000.0:.4f} m) — coordinates appear to be in metres instead of millimetres (1000x unit mismatch); match coordinate magnitudes to IfcSIUnit or set Prefix=None for metres.",
                         )
-                    elif length_prefix is None and max_extent > 50000.0:
+                    elif length_prefix is None and max_extent > 5000.0:
                         add_defect(
                             label,
                             "IFC_UNIT_SCALE_MISMATCH",
-                            f"IFC declares metre LENGTHUNIT (Prefix=None), yet total 3D product extent is {max_extent:.1f} m (>50 km) — coordinates appear to be in millimetres instead of metres (1000x unit mismatch); set Prefix='MILLI' or convert coordinates to metres.",
+                            f"IFC declares metre LENGTHUNIT (Prefix=None), yet total 3D product extent is {max_extent:.1f} m (>5 km) — coordinates appear to be in millimetres instead of metres (1000x unit mismatch); set Prefix='MILLI' or convert coordinates to metres.",
                         )
                 if geom_failures:
                     add_defect(
@@ -1490,7 +1478,7 @@ def audit_ifc(path, label):
                 if mep_boxes_3d and obs_boxes_3d:
                     clash_tol = 20.0 if length_prefix == "MILLI" else 0.02
                     mep_clashes = []
-                    for mn, mx0, my0, mz0, mx1, my1, mz1 in mep_boxes_3d:
+                    for _mc, mn, mx0, my0, mz0, mx1, my1, mz1 in mep_boxes_3d:
                         for on, ox0, oy0, oz0, ox1, oy1, oz1 in obs_boxes_3d:
                             ox = min(mx1, ox1) - max(mx0, ox0)
                             oy = min(my1, oy1) - max(my0, oy0)
@@ -1506,6 +1494,30 @@ def audit_ifc(path, label):
                             label,
                             "IFC_MEP_STRUCTURE_CLASH",
                             f"{len(mep_clashes)}+ 3D MEP-vs-structure/rack AABB clash(es): {', '.join(mep_clashes[:8])}",
+                        )
+                if len(mep_boxes_3d) >= 2:
+                    clash_tol = 20.0 if length_prefix == "MILLI" else 0.02
+                    xs_clashes = []
+                    for mi in range(len(mep_boxes_3d)):
+                        c1, n1, ax0, ay0, az0, ax1, ay1, az1 = mep_boxes_3d[mi]
+                        for mj in range(mi + 1, len(mep_boxes_3d)):
+                            c2, n2, cx0, cy0, cz0, cx1, cy1, cz1 = mep_boxes_3d[mj]
+                            if c1 == c2:
+                                continue
+                            ox = min(ax1, cx1) - max(ax0, cx0)
+                            oy = min(ay1, cy1) - max(ay0, cy0)
+                            oz = min(az1, cz1) - max(az0, cz0)
+                            if ox > clash_tol and oy > clash_tol and oz > clash_tol:
+                                xs_clashes.append(f"{n1} ({c1}) vs {n2} ({c2})")
+                                if len(xs_clashes) >= 8:
+                                    break
+                        if len(xs_clashes) >= 8:
+                            break
+                    if xs_clashes:
+                        add_defect(
+                            label,
+                            "IFC_MEP_CROSS_SERVICE_CLASH",
+                            f"{len(xs_clashes)}+ 3D cross-service MEP-vs-MEP AABB clash(es): {', '.join(xs_clashes[:8])}",
                         )
             except ImportError:
                 pass
@@ -2315,7 +2327,7 @@ def audit_ifc_bytes_locally(data: bytes, label: str) -> dict[str, Any]:
       obs_classes = frozenset({
           "IfcColumn", "IfcBeam", "IfcSlab", "IfcWall", "IfcWallStandardCase", "IfcFurniture",
       })
-      mep_boxes_3d: list[tuple[str, float, float, float, float, float, float]] = []
+      mep_boxes_3d: list[tuple[str, str, float, float, float, float, float, float]] = []
       obs_boxes_3d: list[tuple[str, float, float, float, float, float, float]] = []
       length_prefix: Any = "__UNSET__"
       try:
@@ -2407,7 +2419,7 @@ def audit_ifc_bytes_locally(data: bytes, label: str) -> dict[str, Any]:
               building_boxes_3d.append((ename, bx0, by0, bz0, bx1, by1, bz1))
               building_boxes_2d.append((ename, bx0, by0, bx1, by1))
             elif ecls in mep_classes:
-              mep_boxes_3d.append((ename, bx0, by0, bz0, bx1, by1, bz1))
+              mep_boxes_3d.append((ecls, ename, bx0, by0, bz0, bx1, by1, bz1))
             elif ecls in obs_classes:
               obs_boxes_3d.append((ename, bx0, by0, bz0, bx1, by1, bz1))
         except Exception as g_exc:  # pylint: disable=broad-exception-caught
@@ -2428,13 +2440,13 @@ def audit_ifc_bytes_locally(data: bytes, label: str) -> dict[str, Any]:
                   " match coordinate magnitudes to IfcSIUnit or set Prefix=None for metres."
               ),
           )
-        elif length_prefix is None and max_extent > 50000.0:
+        elif length_prefix is None and max_extent > 5000.0:
           _add_defect(
               label,
               "IFC_UNIT_SCALE_MISMATCH",
               (
                   f"IFC declares metre LENGTHUNIT (Prefix=None), yet total 3D product extent"
-                  f" is {max_extent:.1f} m (>50 km) — coordinates appear to be in millimetres"
+                  f" is {max_extent:.1f} m (>5 km) — coordinates appear to be in millimetres"
                   " instead of metres (1000x unit mismatch); set Prefix='MILLI' or convert"
                   " coordinates to metres."
               ),
@@ -2464,7 +2476,7 @@ def audit_ifc_bytes_locally(data: bytes, label: str) -> dict[str, Any]:
       if mep_boxes_3d and obs_boxes_3d:
         clash_tol = 20.0 if length_prefix == "MILLI" else 0.02
         mep_clashes: list[str] = []
-        for mn, mx0, my0, mz0, mx1, my1, mz1 in mep_boxes_3d:
+        for _mc, mn, mx0, my0, mz0, mx1, my1, mz1 in mep_boxes_3d:
           for on, ox0, oy0, oz0, ox1, oy1, oz1 in obs_boxes_3d:
             ox = min(mx1, ox1) - max(mx0, ox0)
             oy = min(my1, oy1) - max(my0, oy0)
@@ -2480,6 +2492,30 @@ def audit_ifc_bytes_locally(data: bytes, label: str) -> dict[str, Any]:
               label,
               "IFC_MEP_STRUCTURE_CLASH",
               f"{len(mep_clashes)}+ 3D MEP-vs-structure/rack AABB clash(es): {', '.join(mep_clashes[:8])}",
+          )
+      if len(mep_boxes_3d) >= 2:
+        clash_tol = 20.0 if length_prefix == "MILLI" else 0.02
+        xs_clashes: list[str] = []
+        for mi in range(len(mep_boxes_3d)):
+          c1, n1, ax0, ay0, az0, ax1, ay1, az1 = mep_boxes_3d[mi]
+          for mj in range(mi + 1, len(mep_boxes_3d)):
+            c2, n2, cx0, cy0, cz0, cx1, cy1, cz1 = mep_boxes_3d[mj]
+            if c1 == c2:
+              continue
+            ox = min(ax1, cx1) - max(ax0, cx0)
+            oy = min(ay1, cy1) - max(ay0, cy0)
+            oz = min(az1, cz1) - max(az0, cz0)
+            if ox > clash_tol and oy > clash_tol and oz > clash_tol:
+              xs_clashes.append(f"{n1} ({c1}) vs {n2} ({c2})")
+              if len(xs_clashes) >= 8:
+                break
+          if len(xs_clashes) >= 8:
+            break
+        if xs_clashes:
+          _add_defect(
+              label,
+              "IFC_MEP_CROSS_SERVICE_CLASH",
+              f"{len(xs_clashes)}+ 3D cross-service MEP-vs-MEP AABB clash(es): {', '.join(xs_clashes[:8])}",
           )
     except ImportError:
       pass
