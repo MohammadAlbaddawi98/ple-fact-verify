@@ -722,15 +722,39 @@ def _check_electrical_feeder(params: dict[str, Any]) -> dict[str, Any]:
   if (
       params.get("bus_rating_a") is not None
       and params.get("main_breaker_a") is not None
-      and params.get("pv_inverter_a") is not None
+      and (
+          params.get("pv_inverter_a") is not None
+          or params.get("pv_breaker_a") is not None
+      )
   ):
     bus_a = _to_float(params["bus_rating_a"], "bus_rating_a")
     main_a = _to_float(params["main_breaker_a"], "main_breaker_a")
-    pv_a = _to_float(params["pv_inverter_a"], "pv_inverter_a")
+    pv_a = (
+        _to_float(params["pv_inverter_a"], "pv_inverter_a")
+        if params.get("pv_inverter_a") is not None
+        else None
+    )
+    brk_a = (
+        _to_float(params["pv_breaker_a"], "pv_breaker_a")
+        if params.get("pv_breaker_a") is not None
+        else None
+    )
     bus_factor = _to_float(params.get("bus_factor", 1.20), "bus_factor")
-    if bus_a <= 0 or main_a < 0 or pv_a < 0 or bus_factor <= 0:
+    if (
+        bus_a <= 0
+        or main_a < 0
+        or (pv_a is not None and pv_a < 0)
+        or (brk_a is not None and brk_a < 0)
+        or bus_factor <= 0
+    ):
       raise ValueError("invalid NEC 705.12 busbar parameters")
-    supply_a = main_a + 1.25 * pv_a
+    if pv_a is not None and brk_a is not None:
+      pv_ocpd_a = max(1.25 * pv_a, brk_a)
+    elif pv_a is not None:
+      pv_ocpd_a = 1.25 * pv_a
+    else:
+      pv_ocpd_a = brk_a if brk_a is not None else 0.0
+    supply_a = main_a + pv_ocpd_a
     allow_a = bus_factor * bus_a
     metrics["busbar_supply_a"] = round(supply_a, 4)
     metrics["busbar_allow_a"] = round(allow_a, 4)
@@ -1464,15 +1488,26 @@ def _check_hydraulics_shoring(params: dict[str, Any]) -> dict[str, Any]:
     surcharge = _to_float(params.get("surcharge_kpa", 0.0), "surcharge_kpa")
     water_h = _to_float(params.get("water_height_m", 0.0), "water_height_m")
     gamma_w = _to_float(params.get("gamma_w_kn_m3", 9.81), "gamma_w_kn_m3")
-    if surcharge < 0 or water_h < 0 or water_h > h_w:
-      raise ValueError("invalid surcharge_kpa or water_height_m")
+    gamma_sat = _to_float(params.get("gamma_sat_kn_m3", gamma), "gamma_sat_kn_m3")
+    if surcharge < 0 or water_h < 0 or water_h > h_w or gamma_sat <= 0:
+      raise ValueError("invalid surcharge_kpa, water_height_m, or gamma_sat_kn_m3")
     ka = math.tan(math.radians(45.0 - phi / 2.0)) ** 2
     kp = math.tan(math.radians(45.0 + phi / 2.0)) ** 2
-    p_soil = 0.5 * ka * gamma * h_w * h_w
+    h_dry = h_w - water_h
+    gamma_eff = max(0.0, gamma_sat - gamma_w)
+    p_dry = 0.5 * ka * gamma * h_dry * h_dry
+    p_sub_rect = ka * gamma * h_dry * water_h
+    p_sub_tri = 0.5 * ka * gamma_eff * water_h * water_h
+    p_soil = p_dry + p_sub_rect + p_sub_tri
     p_sur = ka * surcharge * h_w
     p_water = 0.5 * gamma_w * water_h * water_h
     total_driving = p_soil + p_sur + p_water
-    ot_moment = p_soil * (h_w / 3.0) + p_sur * (h_w / 2.0) + p_water * (water_h / 3.0)
+    ot_moment = (
+        p_dry * (water_h + h_dry / 3.0)
+        + p_sub_rect * (water_h / 2.0)
+        + (p_sub_tri + p_water) * (water_h / 3.0)
+        + p_sur * (h_w / 2.0)
+    )
     metrics["rankine_ka"] = round(ka, 5)
     metrics["rankine_kp"] = round(kp, 5)
     metrics["total_active_thrust_kn_m"] = round(total_driving, 4)

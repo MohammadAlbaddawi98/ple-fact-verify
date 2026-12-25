@@ -407,6 +407,18 @@ MUTATING_MCP_VERBS = frozenset({
     "revoke",
     "link",
     "unlink",
+    "save",
+    "draft",
+    "store",
+    "attach",
+    "detach",
+    "share",
+    "unshare",
+    "accept",
+    "decline",
+    "confirm",
+    "clear",
+    "reset",
 })
 
 _SCRATCH_PREFIXES = ("/tmp/", "/var/tmp/", "/dev/shm/")
