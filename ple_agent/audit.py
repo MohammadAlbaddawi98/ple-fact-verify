@@ -1321,234 +1321,337 @@ def audit_ifc(path, label):
         return info
     try:
         import ifcopenshell
-        model = ifcopenshell.open(path)
-        info["schema"] = model.schema
-        try:
-            info["entities"] = len(model)
-        except TypeError:
-            info["entities"] = sum(1 for _ in model)
-        if info["entities"] == 0:
-            add_defect(label, "EMPTY_IFC", "IFC file contains 0 entities")
-        else:
-            if hasattr(model, "by_type"):
-                try:
-                    if not model.by_type("IfcUnitAssignment"):
-                        add_warning(label, "IFC_MISSING_UNITS", "IFC model has no IfcUnitAssignment entity")
-                    if not model.by_type("IfcProject"):
-                        add_warning(label, "IFC_MISSING_PROJECT", "IFC model has no IfcProject entity")
-                except Exception:
-                    pass
-            # 1) IFC schema validation (express_rules=False avoids hidden _pytest dep & 0 FP on reference models)
-            try:
-                import ifcopenshell.validate as _ifc_validate
-            except ImportError:
-                _ifc_validate = None
-            if _ifc_validate is not None:
-                try:
-                    v_logger = _ifc_validate.json_logger()
-                    _ifc_validate.validate(model, v_logger, express_rules=False)
-                    v_errs = []
-                    v_warns = []
-                    for st in getattr(v_logger, "statements", None) or ():
-                        if not isinstance(st, dict):
-                            v_errs.append(str(st)[:160])
-                            continue
-                        lvl = str(st.get("level") or "error").lower()
-                        msg = str(st.get("message") or "").replace("\n", " ").strip()[:160]
-                        attr = str(st.get("attribute") or "")[:80]
-                        inst = str(st.get("instance") or "")[:80]
-                        entry = f"{attr}: {msg}" if attr else msg
-                        if inst:
-                            entry = f"{entry} ({inst})"
-                        if lvl == "warning":
-                            v_warns.append(entry)
-                        else:
-                            v_errs.append(entry)
-                    info["schema_errors"] = len(v_errs)
-                    if v_errs:
-                        add_defect(
-                            label,
-                            "IFC_SCHEMA_VIOLATION",
-                            f"{len(v_errs)} schema violation(s), first: {'; '.join(v_errs[:5])}",
-                        )
-                    if v_warns:
-                        add_warning(
-                            label,
-                            "IFC_SCHEMA_WARNING",
-                            f"{len(v_warns)} schema warning(s), first: {'; '.join(v_warns[:3])}",
-                        )
-                except Exception as v_exc:
-                    add_warning(label, "IFC_VALIDATE_ERROR", f"ifcopenshell.validate failed: {str(v_exc)[:160]}")
-            # 2) Bounded 3D Body geometry tessellation check + unit-scale + overlap/MEP clash boxes
-            building_boxes_3d = []
-            building_boxes_2d = []
-            mep_boxes_3d = []
-            obs_boxes_3d = []
-            length_prefix = "__UNSET__"
-            try:
-                for si_u in model.by_type("IfcSIUnit"):
-                    if getattr(si_u, "UnitType", None) == "LENGTHUNIT" and getattr(si_u, "Name", None) == "METRE":
-                        length_prefix = getattr(si_u, "Prefix", None)
-                        break
-            except Exception:
-                pass
-            has_units_in_context = True
-            try:
-                projs = model.by_type("IfcProject")
-                if projs and hasattr(projs[0], "UnitsInContext") and getattr(projs[0], "UnitsInContext") is None:
-                    has_units_in_context = False
-            except Exception:
-                pass
-            if not has_units_in_context:
-                if length_prefix == "MILLI":
-                    add_defect(
-                        label,
-                        "IFC_UNITS_UNLINKED",
-                        "IfcSIUnit declares MILLI-metre (mm) LENGTHUNIT, but IfcProject.UnitsInContext is None — ifcopenshell ignores unlinked units and treats mm coordinates as metres (1000x scale explosion); assign IfcUnitAssignment to IfcProject.UnitsInContext.",
-                    )
-                else:
-                    add_warning(
-                        label,
-                        "IFC_UNITS_UNLINKED",
-                        "IfcProject.UnitsInContext is None; attach IfcUnitAssignment to IfcProject.UnitsInContext so unit conversions are explicit.",
-                    )
-            try:
-                geom_res = None
-                if bool(getattr(ifcopenshell, "__file__", None)):
-                    geom_sub_py = '''
+        geom_res = None
+        psv_jsons = []
+        if bool(getattr(ifcopenshell, "__file__", None)):
+            ifc_sub_py = '''
 import json, sys, time
+import ifcopenshell
+def _emit(payload):
+    print(json.dumps(payload))
+info = {}
+defects = []
+warnings = []
+geom_res = None
+psv_jsons = []
 try:
-    import ifcopenshell
-    import ifcopenshell.geom as _ifc_geom
-except ImportError:
-    print(json.dumps({"ran": False}))
+    model = ifcopenshell.open(sys.argv[1])
+except Exception as exc:
+    defects.append(["CORRUPT_IFC", f"ifcopenshell failed to open IFC: {exc}"])
+    _emit({"ran": True, "info": info, "defects": defects, "warnings": warnings, "geom_res": None, "psv_jsons": []})
     sys.exit(0)
-model = ifcopenshell.open(sys.argv[1])
-GEOM_TYPES = frozenset({"SweptSolid", "Brep", "CSG", "Clipping", "Tessellation", "SolidModel", "MappedRepresentation", "SurfaceModel", "AdvancedSweptSolid"})
-SKIP_GEOM_CLASSES = ("IfcOpeningElement", "IfcSpace", "IfcAnnotation", "IfcGrid")
-MEP_CLASSES = frozenset({"IfcCableCarrierSegment", "IfcPipeSegment", "IfcDuctSegment", "IfcCableSegment", "IfcFlowSegment", "IfcDistributionFlowElement"})
-OBS_CLASSES = frozenset({"IfcColumn", "IfcBeam", "IfcSlab", "IfcWall", "IfcWallStandardCase", "IfcFurniture"})
-geom_settings = _ifc_geom.settings()
+info["schema"] = model.schema
 try:
-    geom_settings.set(geom_settings.USE_WORLD_COORDS, True)
-except Exception:
+    info["entities"] = len(model)
+except TypeError:
+    info["entities"] = sum(1 for _ in model)
+if info["entities"] == 0:
+    defects.append(["EMPTY_IFC", "IFC file contains 0 entities"])
+else:
+    if hasattr(model, "by_type"):
+        try:
+            if not model.by_type("IfcUnitAssignment"):
+                warnings.append(["IFC_MISSING_UNITS", "IFC model has no IfcUnitAssignment entity"])
+            if not model.by_type("IfcProject"):
+                warnings.append(["IFC_MISSING_PROJECT", "IFC model has no IfcProject entity"])
+        except Exception:
+            pass
     try:
-        geom_settings.set("use-world-coords", True)
+        import ifcopenshell.validate as _ifc_validate
+    except ImportError:
+        _ifc_validate = None
+    if _ifc_validate is not None:
+        try:
+            v_logger = _ifc_validate.json_logger()
+            _ifc_validate.validate(model, v_logger, express_rules=False)
+            v_errs = []
+            v_warns = []
+            for st in getattr(v_logger, "statements", None) or ():
+                if not isinstance(st, dict):
+                    v_errs.append(str(st)[:160])
+                    continue
+                lvl = str(st.get("level") or "error").lower()
+                msg = str(st.get("message") or "").replace("\\n", " ").strip()[:160]
+                attr = str(st.get("attribute") or "")[:80]
+                inst = str(st.get("instance") or "")[:80]
+                entry = f"{attr}: {msg}" if attr else msg
+                if inst:
+                    entry = f"{entry} ({inst})"
+                if lvl == "warning":
+                    v_warns.append(entry)
+                else:
+                    v_errs.append(entry)
+            info["schema_errors"] = len(v_errs)
+            if v_errs:
+                defects.append(["IFC_SCHEMA_VIOLATION", f"{len(v_errs)} schema violation(s), first: " + "; ".join(v_errs[:5])])
+            if v_warns:
+                warnings.append(["IFC_SCHEMA_WARNING", f"{len(v_warns)} schema warning(s), first: " + "; ".join(v_warns[:3])])
+        except Exception as v_exc:
+            warnings.append(["IFC_VALIDATE_ERROR", f"ifcopenshell.validate failed: {str(v_exc)[:160]}"])
+    length_prefix = "__UNSET__"
+    try:
+        for si_u in model.by_type("IfcSIUnit"):
+            if getattr(si_u, "UnitType", None) == "LENGTHUNIT" and getattr(si_u, "Name", None) == "METRE":
+                length_prefix = getattr(si_u, "Prefix", None)
+                break
     except Exception:
         pass
-t0 = time.monotonic()
-geom_checked = 0
-geom_failures = []
-g_min = [float("inf"), float("inf"), float("inf")]
-g_max = [float("-inf"), float("-inf"), float("-inf")]
-g_has_verts = False
-building_boxes_3d = []
-building_boxes_2d = []
-mep_boxes_3d = []
-obs_boxes_3d = []
-def _prod_prio(p):
-    cls = p.is_a()
-    if cls == "IfcBuilding":
-        return 0
-    if cls in MEP_CLASSES:
-        return 1
-    if cls in OBS_CLASSES:
-        return 2
-    return 3
-products = sorted(model.by_type("IfcProduct"), key=_prod_prio)
-for elem in products:
-    if geom_checked >= 300 or (time.monotonic() - t0) >= 10.0:
-        break
-    ecls = elem.is_a()
-    if ecls in SKIP_GEOM_CLASSES:
-        continue
-    rep = getattr(elem, "Representation", None)
-    if rep is None:
-        continue
-    has_body = False
-    for r in getattr(rep, "Representations", None) or ():
-        if not getattr(r, "Items", None):
-            continue
-        if getattr(r, "RepresentationIdentifier", None) == "Body" or getattr(r, "RepresentationType", None) in GEOM_TYPES:
-            has_body = True
-            break
-    if not has_body:
-        continue
-    geom_checked += 1
-    ename = str(getattr(elem, "Name", None) or getattr(elem, "GlobalId", None) or elem.id())
+    has_units_in_context = True
     try:
-        shape = _ifc_geom.create_shape(geom_settings, elem)
-        geom = getattr(shape, "geometry", None)
-        verts = getattr(geom, "verts", None)
-        if verts is None or len(verts) == 0:
-            geom_failures.append(f"{ecls} {ename!r}: empty tessellation")
-        elif len(verts) >= 3:
-            xs = verts[0::3]
-            ys = verts[1::3]
-            zs = verts[2::3]
-            bx0, bx1 = float(min(xs)), float(max(xs))
-            by0, by1 = float(min(ys)), float(max(ys))
-            bz0, bz1 = float(min(zs)), float(max(zs))
-            if bx0 < g_min[0]: g_min[0] = bx0
-            if by0 < g_min[1]: g_min[1] = by0
-            if bz0 < g_min[2]: g_min[2] = bz0
-            if bx1 > g_max[0]: g_max[0] = bx1
-            if by1 > g_max[1]: g_max[1] = by1
-            if bz1 > g_max[2]: g_max[2] = bz1
-            g_has_verts = True
-            if elem.is_a("IfcBuilding"):
-                building_boxes_3d.append([ename, bx0, by0, bz0, bx1, by1, bz1])
-                building_boxes_2d.append([ename, bx0, by0, bx1, by1])
-            elif ecls in MEP_CLASSES:
-                mep_boxes_3d.append([ecls, ename, bx0, by0, bz0, bx1, by1, bz1])
-            elif ecls in OBS_CLASSES:
-                obs_boxes_3d.append([ename, bx0, by0, bz0, bx1, by1, bz1])
-    except Exception as g_exc:
-        geom_failures.append(f"{ecls} {ename!r}: {str(g_exc)[:100]}")
-print(json.dumps({
-    "ran": True,
-    "geom_checked": geom_checked,
-    "geom_failures": geom_failures,
-    "g_min": g_min if g_has_verts else None,
-    "g_max": g_max if g_has_verts else None,
-    "g_has_verts": g_has_verts,
-    "building_boxes_3d": building_boxes_3d,
-    "building_boxes_2d": building_boxes_2d,
-    "mep_boxes_3d": mep_boxes_3d,
-    "obs_boxes_3d": obs_boxes_3d,
-}))
+        projs = model.by_type("IfcProject")
+        if projs and hasattr(projs[0], "UnitsInContext") and getattr(projs[0], "UnitsInContext") is None:
+            has_units_in_context = False
+    except Exception:
+        pass
+    if not has_units_in_context:
+        if length_prefix == "MILLI":
+            defects.append(["IFC_UNITS_UNLINKED", "IfcSIUnit declares MILLI-metre (mm) LENGTHUNIT, but IfcProject.UnitsInContext is None — ifcopenshell ignores unlinked units and treats mm coordinates as metres (1000x scale explosion); assign IfcUnitAssignment to IfcProject.UnitsInContext."])
+        else:
+            warnings.append(["IFC_UNITS_UNLINKED", "IfcProject.UnitsInContext is None; attach IfcUnitAssignment to IfcProject.UnitsInContext so unit conversions are explicit."])
+    try:
+        import ifcopenshell.geom as _ifc_geom
+        GEOM_TYPES = frozenset({"SweptSolid", "Brep", "CSG", "Clipping", "Tessellation", "SolidModel", "MappedRepresentation", "SurfaceModel", "AdvancedSweptSolid"})
+        SKIP_GEOM_CLASSES = ("IfcOpeningElement", "IfcSpace", "IfcAnnotation", "IfcGrid")
+        MEP_CLASSES = frozenset({"IfcCableCarrierSegment", "IfcPipeSegment", "IfcDuctSegment", "IfcCableSegment", "IfcFlowSegment", "IfcDistributionFlowElement"})
+        OBS_CLASSES = frozenset({"IfcColumn", "IfcBeam", "IfcSlab", "IfcWall", "IfcWallStandardCase", "IfcFurniture"})
+        geom_settings = _ifc_geom.settings()
+        try:
+            geom_settings.set(geom_settings.USE_WORLD_COORDS, True)
+        except Exception:
+            try:
+                geom_settings.set("use-world-coords", True)
+            except Exception:
+                pass
+        t0 = time.monotonic()
+        geom_checked = 0
+        geom_failures = []
+        g_min = [float("inf"), float("inf"), float("inf")]
+        g_max = [float("-inf"), float("-inf"), float("-inf")]
+        g_has_verts = False
+        building_boxes_3d = []
+        building_boxes_2d = []
+        mep_boxes_3d = []
+        obs_boxes_3d = []
+        def _prod_prio(p):
+            cls = p.is_a()
+            if cls == "IfcBuilding":
+                return 0
+            if cls in MEP_CLASSES:
+                return 1
+            if cls in OBS_CLASSES:
+                return 2
+            return 3
+        products = sorted(model.by_type("IfcProduct"), key=_prod_prio)
+        for elem in products:
+            if geom_checked >= 300 or (time.monotonic() - t0) >= 10.0:
+                break
+            ecls = elem.is_a()
+            if ecls in SKIP_GEOM_CLASSES:
+                continue
+            rep = getattr(elem, "Representation", None)
+            if rep is None:
+                continue
+            has_body = False
+            for r in getattr(rep, "Representations", None) or ():
+                if not getattr(r, "Items", None):
+                    continue
+                if getattr(r, "RepresentationIdentifier", None) == "Body" or getattr(r, "RepresentationType", None) in GEOM_TYPES:
+                    has_body = True
+                    break
+            if not has_body:
+                continue
+            geom_checked += 1
+            ename = str(getattr(elem, "Name", None) or getattr(elem, "GlobalId", None) or elem.id())
+            try:
+                shape = _ifc_geom.create_shape(geom_settings, elem)
+                geom = getattr(shape, "geometry", None)
+                verts = getattr(geom, "verts", None)
+                if verts is None or len(verts) == 0:
+                    geom_failures.append(f"{ecls} {ename!r}: empty tessellation")
+                elif len(verts) >= 3:
+                    xs = verts[0::3]
+                    ys = verts[1::3]
+                    zs = verts[2::3]
+                    bx0, bx1 = float(min(xs)), float(max(xs))
+                    by0, by1 = float(min(ys)), float(max(ys))
+                    bz0, bz1 = float(min(zs)), float(max(zs))
+                    if bx0 < g_min[0]: g_min[0] = bx0
+                    if by0 < g_min[1]: g_min[1] = by0
+                    if bz0 < g_min[2]: g_min[2] = bz0
+                    if bx1 > g_max[0]: g_max[0] = bx1
+                    if by1 > g_max[1]: g_max[1] = by1
+                    if bz1 > g_max[2]: g_max[2] = bz1
+                    g_has_verts = True
+                    if elem.is_a("IfcBuilding"):
+                        building_boxes_3d.append([ename, bx0, by0, bz0, bx1, by1, bz1])
+                        building_boxes_2d.append([ename, bx0, by0, bx1, by1])
+                    elif ecls in MEP_CLASSES:
+                        mep_boxes_3d.append([ecls, ename, bx0, by0, bz0, bx1, by1, bz1])
+                    elif ecls in OBS_CLASSES:
+                        obs_boxes_3d.append([ename, bx0, by0, bz0, bx1, by1, bz1])
+            except Exception as g_exc:
+                geom_failures.append(f"{ecls} {ename!r}: {str(g_exc)[:100]}")
+        geom_res = {
+            "ran": True,
+            "geom_checked": geom_checked,
+            "geom_failures": geom_failures,
+            "g_min": g_min if g_has_verts else None,
+            "g_max": g_max if g_has_verts else None,
+            "g_has_verts": g_has_verts,
+            "building_boxes_3d": building_boxes_3d,
+            "building_boxes_2d": building_boxes_2d,
+            "mep_boxes_3d": mep_boxes_3d,
+            "obs_boxes_3d": obs_boxes_3d,
+        }
+    except ImportError:
+        pass
+    except Exception as g_top_exc:
+        warnings.append(["IFC_GEOM_CHECK_ERROR", f"ifcopenshell.geom check failed: {str(g_top_exc)[:160]}"])
+    try:
+        for psv in model.by_type("IfcPropertySingleValue")[:500]:
+            nv = getattr(psv, "NominalValue", None)
+            wv = getattr(nv, "wrappedValue", None)
+            if isinstance(wv, str) and len(wv) <= 500000:
+                ws = wv.strip()
+                if ws.startswith("{") and ws.endswith("}"):
+                    psv_jsons.append(ws)
+    except Exception:
+        pass
+_emit({"ran": True, "info": info, "defects": defects, "warnings": warnings, "geom_res": geom_res, "psv_jsons": psv_jsons})
 '''
+            try:
+                proc = subprocess.run(
+                    [sys.executable, "-c", ifc_sub_py, path],
+                    capture_output=True,
+                    text=True,
+                    timeout=25,
+                )
+            except subprocess.TimeoutExpired:
+                add_defect(
+                    label,
+                    "IFC_GEOM_TIMEOUT",
+                    "Container IFC validator timed out after 25s; simplify/fix malformed geometry.",
+                )
+                return info
+            if proc.returncode != 0:
+                add_defect(
+                    label,
+                    "IFC_GEOM_CRASH",
+                    f"Container IFC validator crashed (rc={proc.returncode}, likely malformed STEP/OpenCASCADE geometry); rewrite valid IFC4 geometry and re-verify.",
+                )
+                return info
+            sub_data = None
+            sub_lines = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
+            for ln in reversed(sub_lines):
+                if ln.startswith("{") and ln.endswith("}"):
                     try:
-                        proc = subprocess.run(
-                            [sys.executable, "-c", geom_sub_py, path],
-                            capture_output=True,
-                            text=True,
-                            timeout=18,
-                        )
-                        if proc.returncode != 0:
+                        cand = json.loads(ln)
+                        if isinstance(cand, dict) and cand.get("ran"):
+                            sub_data = cand
+                            break
+                    except ValueError:
+                        continue
+            if sub_data is None:
+                add_warning(
+                    label,
+                    "IFC_SUBPROCESS_PARSE_ERROR",
+                    f"Could not parse container IFC subprocess output: {(proc.stdout or proc.stderr or '')[:200]}",
+                )
+                return info
+            info.update(sub_data.get("info") or {})
+            for dcode, dmsg in sub_data.get("defects") or ():
+                add_defect(label, dcode, dmsg)
+            for wcode, wmsg in sub_data.get("warnings") or ():
+                add_warning(label, wcode, wmsg)
+            geom_res = sub_data.get("geom_res")
+            psv_jsons = list(sub_data.get("psv_jsons") or ())
+        else:
+            model = ifcopenshell.open(path)
+            info["schema"] = model.schema
+            try:
+                info["entities"] = len(model)
+            except TypeError:
+                info["entities"] = sum(1 for _ in model)
+            if info["entities"] == 0:
+                add_defect(label, "EMPTY_IFC", "IFC file contains 0 entities")
+            else:
+                if hasattr(model, "by_type"):
+                    try:
+                        if not model.by_type("IfcUnitAssignment"):
+                            add_warning(label, "IFC_MISSING_UNITS", "IFC model has no IfcUnitAssignment entity")
+                        if not model.by_type("IfcProject"):
+                            add_warning(label, "IFC_MISSING_PROJECT", "IFC model has no IfcProject entity")
+                    except Exception:
+                        pass
+                try:
+                    import ifcopenshell.validate as _ifc_validate
+                except ImportError:
+                    _ifc_validate = None
+                if _ifc_validate is not None:
+                    try:
+                        v_logger = _ifc_validate.json_logger()
+                        _ifc_validate.validate(model, v_logger, express_rules=False)
+                        v_errs = []
+                        v_warns = []
+                        for st in getattr(v_logger, "statements", None) or ():
+                            if not isinstance(st, dict):
+                                v_errs.append(str(st)[:160])
+                                continue
+                            lvl = str(st.get("level") or "error").lower()
+                            msg = str(st.get("message") or "").replace("\n", " ").strip()[:160]
+                            attr = str(st.get("attribute") or "")[:80]
+                            inst = str(st.get("instance") or "")[:80]
+                            entry = f"{attr}: {msg}" if attr else msg
+                            if inst:
+                                entry = f"{entry} ({inst})"
+                            if lvl == "warning":
+                                v_warns.append(entry)
+                            else:
+                                v_errs.append(entry)
+                        info["schema_errors"] = len(v_errs)
+                        if v_errs:
                             add_defect(
                                 label,
-                                "IFC_GEOM_CRASH",
-                                f"Container IFC geometry validator crashed (rc={proc.returncode}, likely malformed STEP/OpenCASCADE geometry); rewrite valid IFC4 geometry and re-verify.",
+                                "IFC_SCHEMA_VIOLATION",
+                                f"{len(v_errs)} schema violation(s), first: {'; '.join(v_errs[:5])}",
                             )
-                        else:
-                            sub_lines = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
-                            for ln in reversed(sub_lines):
-                                if ln.startswith("{") and ln.endswith("}"):
-                                    try:
-                                        parsed_geom = json.loads(ln)
-                                        if isinstance(parsed_geom, dict) and parsed_geom.get("ran"):
-                                            geom_res = parsed_geom
-                                        break
-                                    except ValueError:
-                                        continue
-                    except subprocess.TimeoutExpired:
+                        if v_warns:
+                            add_warning(
+                                label,
+                                "IFC_SCHEMA_WARNING",
+                                f"{len(v_warns)} schema warning(s), first: {'; '.join(v_warns[:3])}",
+                            )
+                    except Exception as v_exc:
+                        add_warning(label, "IFC_VALIDATE_ERROR", f"ifcopenshell.validate failed: {str(v_exc)[:160]}")
+                length_prefix = "__UNSET__"
+                try:
+                    for si_u in model.by_type("IfcSIUnit"):
+                        if getattr(si_u, "UnitType", None) == "LENGTHUNIT" and getattr(si_u, "Name", None) == "METRE":
+                            length_prefix = getattr(si_u, "Prefix", None)
+                            break
+                except Exception:
+                    pass
+                has_units_in_context = True
+                try:
+                    projs = model.by_type("IfcProject")
+                    if projs and hasattr(projs[0], "UnitsInContext") and getattr(projs[0], "UnitsInContext") is None:
+                        has_units_in_context = False
+                except Exception:
+                    pass
+                if not has_units_in_context:
+                    if length_prefix == "MILLI":
                         add_defect(
                             label,
-                            "IFC_GEOM_TIMEOUT",
-                            "Container IFC geometry validator timed out after 18s; simplify/fix malformed geometry.",
+                            "IFC_UNITS_UNLINKED",
+                            "IfcSIUnit declares MILLI-metre (mm) LENGTHUNIT, but IfcProject.UnitsInContext is None — ifcopenshell ignores unlinked units and treats mm coordinates as metres (1000x scale explosion); assign IfcUnitAssignment to IfcProject.UnitsInContext.",
                         )
-                else:
+                    else:
+                        add_warning(
+                            label,
+                            "IFC_UNITS_UNLINKED",
+                            "IfcProject.UnitsInContext is None; attach IfcUnitAssignment to IfcProject.UnitsInContext so unit conversions are explicit.",
+                        )
+                try:
                     import ifcopenshell.geom as _ifc_geom
                     GEOM_TYPES = frozenset({
                         "SweptSolid", "Brep", "CSG", "Clipping", "Tessellation",
@@ -1576,6 +1679,10 @@ print(json.dumps({
                     g_min = [float("inf"), float("inf"), float("inf")]
                     g_max = [float("-inf"), float("-inf"), float("-inf")]
                     g_has_verts = False
+                    building_boxes_3d = []
+                    building_boxes_2d = []
+                    mep_boxes_3d = []
+                    obs_boxes_3d = []
                     def _prod_prio(p):
                         cls = p.is_a()
                         if cls == "IfcBuilding":
@@ -1650,144 +1757,146 @@ print(json.dumps({
                         "mep_boxes_3d": mep_boxes_3d,
                         "obs_boxes_3d": obs_boxes_3d,
                     }
-                if geom_res is not None:
-                    geom_checked = int(geom_res.get("geom_checked") or 0)
-                    geom_failures = list(geom_res.get("geom_failures") or [])
-                    g_has_verts = bool(geom_res.get("g_has_verts"))
-                    g_min = geom_res.get("g_min") or [0.0, 0.0, 0.0]
-                    g_max = geom_res.get("g_max") or [0.0, 0.0, 0.0]
-                    building_boxes_3d = [tuple(x) for x in (geom_res.get("building_boxes_3d") or [])]
-                    building_boxes_2d = [tuple(x) for x in (geom_res.get("building_boxes_2d") or [])]
-                    mep_boxes_3d = [tuple(x) for x in (geom_res.get("mep_boxes_3d") or [])]
-                    obs_boxes_3d = [tuple(x) for x in (geom_res.get("obs_boxes_3d") or [])]
-                    info["geom_checked"] = geom_checked
-                    info["geom_failures"] = len(geom_failures)
-                    if geom_checked >= 3 and g_has_verts:
-                        max_extent = max(g_max[0] - g_min[0], g_max[1] - g_min[1], g_max[2] - g_min[2])
-                        info["scene_extent"] = round(max_extent, 3)
-                        if 0.0 < max_extent < 0.5:
-                            add_defect(
-                                label,
-                                "IFC_UNIT_SCALE_MISMATCH",
-                                f"Total 3D product extent in SI metres is only {max_extent:.4f} m (<0.5 m) — coordinates appear to be written in metres under a MILLI-metre (mm) IfcUnitAssignment (1000x under-scaled); scale coordinates to match IfcSIUnit or set Prefix=None for metres.",
-                            )
-                        elif max_extent > 5000.0:
-                            add_defect(
-                                label,
-                                "IFC_UNIT_SCALE_MISMATCH",
-                                f"Total 3D product extent in SI metres is {max_extent:.1f} m (>5 km) — coordinates appear to be written in millimetres without an active MILLI-metre IfcProject.UnitsInContext (1000x over-scaled); link a MILLI IfcSIUnit to IfcProject.UnitsInContext or convert coordinates to metres.",
-                            )
-                        if len(mep_boxes_3d) >= 3 and max_extent >= 5.0:
-                            max_mep_seg_len = max(
-                                max(bx1 - bx0, by1 - by0, bz1 - bz0)
-                                for _mc, _mn, bx0, by0, bz0, bx1, by1, bz1 in mep_boxes_3d
-                            )
-                            if 0.0 < max_mep_seg_len < 0.10:
-                                add_defect(
-                                    label,
-                                    "IFC_UNIT_SCALE_MISMATCH",
-                                    f"All {len(mep_boxes_3d)} MEP segments are <0.10 m long in SI metres (max segment = {max_mep_seg_len:.4f} m inside a {max_extent:.1f} m scene) — MEP extrusion lengths/profiles appear to be written in metres under a MILLI-metre unit context (1000x under-scaled).",
-                                )
-                    if geom_failures:
+                except ImportError:
+                    pass
+                except Exception as g_top_exc:
+                    add_warning(label, "IFC_GEOM_CHECK_ERROR", f"ifcopenshell.geom check failed: {str(g_top_exc)[:160]}")
+                try:
+                    for psv in model.by_type("IfcPropertySingleValue")[:500]:
+                        nv = getattr(psv, "NominalValue", None)
+                        wv = getattr(nv, "wrappedValue", None)
+                        if isinstance(wv, str) and len(wv) <= 500000:
+                            ws = wv.strip()
+                            if ws.startswith("{") and ws.endswith("}"):
+                                psv_jsons.append(ws)
+                except Exception:
+                    pass
+        building_boxes_2d = []
+        if geom_res is not None:
+            geom_checked = int(geom_res.get("geom_checked") or 0)
+            geom_failures = list(geom_res.get("geom_failures") or [])
+            g_has_verts = bool(geom_res.get("g_has_verts"))
+            g_min = geom_res.get("g_min") or [0.0, 0.0, 0.0]
+            g_max = geom_res.get("g_max") or [0.0, 0.0, 0.0]
+            building_boxes_3d = [tuple(x) for x in (geom_res.get("building_boxes_3d") or [])]
+            building_boxes_2d = [tuple(x) for x in (geom_res.get("building_boxes_2d") or [])]
+            mep_boxes_3d = [tuple(x) for x in (geom_res.get("mep_boxes_3d") or [])]
+            obs_boxes_3d = [tuple(x) for x in (geom_res.get("obs_boxes_3d") or [])]
+            info["geom_checked"] = geom_checked
+            info["geom_failures"] = len(geom_failures)
+            if geom_checked >= 3 and g_has_verts:
+                max_extent = max(g_max[0] - g_min[0], g_max[1] - g_min[1], g_max[2] - g_min[2])
+                info["scene_extent"] = round(max_extent, 3)
+                if 0.0 < max_extent < 0.5:
+                    add_defect(
+                        label,
+                        "IFC_UNIT_SCALE_MISMATCH",
+                        f"Total 3D product extent in SI metres is only {max_extent:.4f} m (<0.5 m) — coordinates appear to be written in metres under a MILLI-metre (mm) IfcUnitAssignment (1000x under-scaled); scale coordinates to match IfcSIUnit or set Prefix=None for metres.",
+                    )
+                elif max_extent > 5000.0:
+                    add_defect(
+                        label,
+                        "IFC_UNIT_SCALE_MISMATCH",
+                        f"Total 3D product extent in SI metres is {max_extent:.1f} m (>5 km) — coordinates appear to be written in millimetres without an active MILLI-metre IfcProject.UnitsInContext (1000x over-scaled); link a MILLI IfcSIUnit to IfcProject.UnitsInContext or convert coordinates to metres.",
+                    )
+                if len(mep_boxes_3d) >= 3 and max_extent >= 5.0:
+                    max_mep_seg_len = max(
+                        max(bx1 - bx0, by1 - by0, bz1 - bz0)
+                        for _mc, _mn, bx0, by0, bz0, bx1, by1, bz1 in mep_boxes_3d
+                    )
+                    if 0.0 < max_mep_seg_len < 0.10:
                         add_defect(
                             label,
-                            "IFC_GEOM_TESSELLATION_ERROR",
-                            f"{len(geom_failures)}/{geom_checked} product(s) failed Body tessellation: {'; '.join(geom_failures[:6])}",
+                            "IFC_UNIT_SCALE_MISMATCH",
+                            f"All {len(mep_boxes_3d)} MEP segments are <0.10 m long in SI metres (max segment = {max_mep_seg_len:.4f} m inside a {max_extent:.1f} m scene) — MEP extrusion lengths/profiles appear to be written in metres under a MILLI-metre unit context (1000x under-scaled).",
                         )
-                    b_overlaps = []
-                    for bi in range(len(building_boxes_3d)):
-                        n1, ax0, ay0, az0, ax1, ay1, az1 = building_boxes_3d[bi]
-                        for bj in range(bi + 1, len(building_boxes_3d)):
-                            n2, cx0, cy0, cz0, cx1, cy1, cz1 = building_boxes_3d[bj]
-                            ox = min(ax1, cx1) - max(ax0, cx0)
-                            oy = min(ay1, cy1) - max(ay0, cy0)
-                            oz = min(az1, cz1) - max(az0, cz0)
-                            if ox > 0.05 and oy > 0.05 and oz > 0.05:
-                                b_overlaps.append(f"{n1} vs {n2} ({ox:.2f}x{oy:.2f}x{oz:.2f})")
-                    if b_overlaps:
-                        add_defect(
-                            label,
-                            "IFC_BUILDING_OVERLAP",
-                            f"{len(b_overlaps)} world-space IfcBuilding AABB overlap(s): {', '.join(b_overlaps[:8])}",
-                        )
-                    if mep_boxes_3d and obs_boxes_3d:
-                        clash_tol = 0.02
-                        mep_clashes = []
-                        for _mc, mn, mx0, my0, mz0, mx1, my1, mz1 in mep_boxes_3d:
-                            for on, ox0, oy0, oz0, ox1, oy1, oz1 in obs_boxes_3d:
-                                ox = min(mx1, ox1) - max(mx0, ox0)
-                                oy = min(my1, oy1) - max(my0, oy0)
-                                oz = min(mz1, oz1) - max(mz0, oz0)
-                                if ox > clash_tol and oy > clash_tol and oz > clash_tol:
-                                    mep_clashes.append(f"{mn} vs {on}")
-                                    if len(mep_clashes) >= 8:
-                                        break
+            if geom_failures:
+                add_defect(
+                    label,
+                    "IFC_GEOM_TESSELLATION_ERROR",
+                    f"{len(geom_failures)}/{geom_checked} product(s) failed Body tessellation: {'; '.join(geom_failures[:6])}",
+                )
+            b_overlaps = []
+            for bi in range(len(building_boxes_3d)):
+                n1, ax0, ay0, az0, ax1, ay1, az1 = building_boxes_3d[bi]
+                for bj in range(bi + 1, len(building_boxes_3d)):
+                    n2, cx0, cy0, cz0, cx1, cy1, cz1 = building_boxes_3d[bj]
+                    ox = min(ax1, cx1) - max(ax0, cx0)
+                    oy = min(ay1, cy1) - max(ay0, cy0)
+                    oz = min(az1, cz1) - max(az0, cz0)
+                    if ox > 0.05 and oy > 0.05 and oz > 0.05:
+                        b_overlaps.append(f"{n1} vs {n2} ({ox:.2f}x{oy:.2f}x{oz:.2f})")
+            if b_overlaps:
+                add_defect(
+                    label,
+                    "IFC_BUILDING_OVERLAP",
+                    f"{len(b_overlaps)} world-space IfcBuilding AABB overlap(s): {', '.join(b_overlaps[:8])}",
+                )
+            if mep_boxes_3d and obs_boxes_3d:
+                clash_tol = 0.02
+                mep_clashes = []
+                for _mc, mn, mx0, my0, mz0, mx1, my1, mz1 in mep_boxes_3d:
+                    for on, ox0, oy0, oz0, ox1, oy1, oz1 in obs_boxes_3d:
+                        ox = min(mx1, ox1) - max(mx0, ox0)
+                        oy = min(my1, oy1) - max(my0, oy0)
+                        oz = min(mz1, oz1) - max(mz0, oz0)
+                        if ox > clash_tol and oy > clash_tol and oz > clash_tol:
+                            mep_clashes.append(f"{mn} vs {on}")
                             if len(mep_clashes) >= 8:
                                 break
-                        if mep_clashes:
-                            add_defect(
-                                label,
-                                "IFC_MEP_STRUCTURE_CLASH",
-                                f"{len(mep_clashes)}+ 3D MEP-vs-structure/rack AABB clash(es): {', '.join(mep_clashes[:8])}",
-                            )
-                    if len(mep_boxes_3d) >= 2:
-                        clash_tol = 0.02
-                        xs_clashes = []
-                        same_clashes = []
-                        for mi in range(len(mep_boxes_3d)):
-                            c1, n1, ax0, ay0, az0, ax1, ay1, az1 = mep_boxes_3d[mi]
-                            for mj in range(mi + 1, len(mep_boxes_3d)):
-                                c2, n2, cx0, cy0, cz0, cx1, cy1, cz1 = mep_boxes_3d[mj]
-                                if c1 == c2 and len(same_clashes) >= 8:
-                                    continue
-                                if c1 != c2 and len(xs_clashes) >= 8:
-                                    continue
-                                ox = min(ax1, cx1) - max(ax0, cx0)
-                                oy = min(ay1, cy1) - max(ay0, cy0)
-                                oz = min(az1, cz1) - max(az0, cz0)
-                                if ox > clash_tol and oy > clash_tol and oz > clash_tol:
-                                    if c1 == c2:
-                                        same_clashes.append(f"{n1} x {n2} ({c1})")
-                                    else:
-                                        xs_clashes.append(f"{n1} ({c1}) vs {n2} ({c2})")
-                                if len(xs_clashes) >= 8 and len(same_clashes) >= 8:
-                                    break
-                            if len(xs_clashes) >= 8 and len(same_clashes) >= 8:
-                                break
-                        if xs_clashes:
-                            add_defect(
-                                label,
-                                "IFC_MEP_CROSS_SERVICE_CLASH",
-                                f"{len(xs_clashes)}+ 3D cross-service MEP-vs-MEP AABB clash(es): {', '.join(xs_clashes[:8])}",
-                            )
-                        if same_clashes:
-                            add_defect(
-                                label,
-                                "IFC_MEP_SAME_SERVICE_CLASH",
-                                f"{len(same_clashes)}+ 3D same-service MEP-vs-MEP AABB overlap(s) (terminate branches cleanly at spine outer surface instead of penetrating through spine volume): {', '.join(same_clashes[:8])}",
-                            )
-            except ImportError:
-                pass
-            except Exception as g_top_exc:
-                add_warning(label, "IFC_GEOM_CHECK_ERROR", f"ifcopenshell.geom check failed: {str(g_top_exc)[:160]}")
-            # 3) Check JSON graph/network payloads and 2D corridor-vs-building clearances embedded in IfcPropertySingleValue
+                    if len(mep_clashes) >= 8:
+                        break
+                if mep_clashes:
+                    add_defect(
+                        label,
+                        "IFC_MEP_STRUCTURE_CLASH",
+                        f"{len(mep_clashes)}+ 3D MEP-vs-structure/rack AABB clash(es): {', '.join(mep_clashes[:8])}",
+                    )
+            if len(mep_boxes_3d) >= 2:
+                clash_tol = 0.02
+                xs_clashes = []
+                same_clashes = []
+                for mi in range(len(mep_boxes_3d)):
+                    c1, n1, ax0, ay0, az0, ax1, ay1, az1 = mep_boxes_3d[mi]
+                    for mj in range(mi + 1, len(mep_boxes_3d)):
+                        c2, n2, cx0, cy0, cz0, cx1, cy1, cz1 = mep_boxes_3d[mj]
+                        if c1 == c2 and len(same_clashes) >= 8:
+                            continue
+                        if c1 != c2 and len(xs_clashes) >= 8:
+                            continue
+                        ox = min(ax1, cx1) - max(ax0, cx0)
+                        oy = min(ay1, cy1) - max(ay0, cy0)
+                        oz = min(az1, cz1) - max(az0, cz0)
+                        if ox > clash_tol and oy > clash_tol and oz > clash_tol:
+                            if c1 == c2:
+                                same_clashes.append(f"{n1} x {n2} ({c1})")
+                            else:
+                                xs_clashes.append(f"{n1} ({c1}) vs {n2} ({c2})")
+                        if len(xs_clashes) >= 8 and len(same_clashes) >= 8:
+                            break
+                    if len(xs_clashes) >= 8 and len(same_clashes) >= 8:
+                        break
+                if xs_clashes:
+                    add_defect(
+                        label,
+                        "IFC_MEP_CROSS_SERVICE_CLASH",
+                        f"{len(xs_clashes)}+ 3D cross-service MEP-vs-MEP AABB clash(es): {', '.join(xs_clashes[:8])}",
+                    )
+                if same_clashes:
+                    add_defect(
+                        label,
+                        "IFC_MEP_SAME_SERVICE_CLASH",
+                        f"{len(same_clashes)}+ 3D same-service MEP-vs-MEP AABB overlap(s) (terminate branches cleanly at spine outer surface instead of penetrating through spine volume): {', '.join(same_clashes[:8])}",
+                    )
+        for ws in psv_jsons:
             try:
-                for psv in model.by_type("IfcPropertySingleValue")[:500]:
-                    nv = getattr(psv, "NominalValue", None)
-                    wv = getattr(nv, "wrappedValue", None)
-                    if isinstance(wv, str) and len(wv) <= 500000:
-                        ws = wv.strip()
-                        if ws.startswith("{") and ws.endswith("}"):
-                            try:
-                                parsed_prop = json.loads(ws)
-                            except ValueError:
-                                continue
-                            check_json_graph_refs(parsed_prop, label, add_defect)
-                            _check_ifc_network_building_clearances(
-                                parsed_prop, building_boxes_2d, label, add_defect, warn_cb=add_warning
-                            )
-            except Exception:
-                pass
+                parsed_prop = json.loads(ws)
+            except ValueError:
+                continue
+            check_json_graph_refs(parsed_prop, label, add_defect)
+            _check_ifc_network_building_clearances(
+                parsed_prop, building_boxes_2d, label, add_defect, warn_cb=add_warning
+            )
     except ImportError:
         info["needs_host_ifc_audit"] = True
         info["note"] = "ifcopenshell not installed in task container; deferring to harness IFC auditor"
