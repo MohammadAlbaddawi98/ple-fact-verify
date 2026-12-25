@@ -54,6 +54,12 @@ UNSUPPORTED = re.compile(
     r" (allowed|permitted)|extra (inputs|fields)|unexpected",
     re.I,
 )
+IMAGE_UNSUPPORTED = re.compile(
+    r"image_url|image input|does not support.{0,30}image|vision|multimodal"
+    r"|media_type|cannot process image|invalid image",
+    re.I,
+)
+_IMAGE_ESTIMATE_PLACEHOLDER = "x" * 6400  # ~1,600 tokens per image block
 CALL_FIELDS = {"index", "id", "type", "function"}
 FUNCTION_FIELDS = {"name", "arguments"}
 DELTA_FIELDS = {
@@ -205,6 +211,33 @@ def _drop_unsigned_thinking(message: dict[str, Any]) -> dict[str, Any]:
   return message
 
 
+def strip_images_from_messages(
+    messages: list[dict[str, Any]],
+    reason: str = (
+        "[image omitted: model endpoint does not support image_url input;"
+        " inspect via bash/python3]"
+    ),
+) -> int:
+  """Replaces `image_url` blocks inside multimodal list content with text placeholders."""
+  replaced = 0
+  for m in messages:
+    content = m.get("content")
+    if not isinstance(content, list):
+      continue
+    new_blocks: list[Any] = []
+    changed = False
+    for blk in content:
+      if isinstance(blk, dict) and blk.get("type") == "image_url":
+        new_blocks.append({"type": "text", "text": reason})
+        replaced += 1
+        changed = True
+      else:
+        new_blocks.append(blk)
+    if changed:
+      m["content"] = new_blocks
+  return replaced
+
+
 def mark_claude_cache(
     messages: list[dict[str, Any]], is_claude: bool
 ) -> list[dict[str, Any]]:
@@ -224,6 +257,14 @@ def mark_claude_cache(
               "cache_control": {"type": "ephemeral"},
           }],
       }
+    elif isinstance(content, list) and content:
+      blocks = list(content)
+      last = blocks[-1]
+      if isinstance(last, dict):
+        blocks[-1] = {**last, "cache_control": {"type": "ephemeral"}}
+        out[idx] = {**m, "content": blocks}
+      else:
+        out[idx] = {**m, "cache_control": {"type": "ephemeral"}}
     else:
       out[idx] = {**m, "cache_control": {"type": "ephemeral"}}
   return out
@@ -250,7 +291,23 @@ def response_input(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
           "output": m["content"],
       })
     elif m["role"] != "assistant":
-      items.append({"role": m["role"], "content": m["content"]})
+      content = m["content"]
+      if isinstance(content, list):
+        mapped: list[dict[str, Any]] = []
+        for blk in content:
+          if not isinstance(blk, dict):
+            mapped.append({"type": "input_text", "text": str(blk)})
+          elif blk.get("type") == "text":
+            mapped.append({"type": "input_text", "text": str(blk.get("text", ""))})
+          elif blk.get("type") == "image_url":
+            iu = blk.get("image_url")
+            url = iu.get("url", "") if isinstance(iu, dict) else str(iu or "")
+            mapped.append({"type": "input_image", "image_url": url})
+          else:
+            mapped.append(blk)
+        items.append({"role": m["role"], "content": mapped})
+      else:
+        items.append({"role": m["role"], "content": content})
     elif "output_items" in m:
       calls = iter(m.get("tool_calls") or [])
       for item in m["output_items"]:
@@ -395,7 +452,7 @@ class ModelClient:
         base_url=config.model_base_url or None,
         api_key=config.model_api_key,
         max_retries=0,
-        timeout=900,
+        timeout=1800,
     )
     self.output_ceiling = config.max_output_tokens
     self.max_output = self.output_ceiling
@@ -404,6 +461,7 @@ class ModelClient:
     self._conv_tokens: dict[int, int] = {}
     self.token_limit = "max_completion_tokens"
     self.allow_effort = True
+    self.allow_images = True
     self.responses = config.model_name.lower().startswith(RESPONSES_MODELS)
     self.total_calls = 0
     self.total_input_tokens = 0
@@ -453,13 +511,24 @@ class ModelClient:
 
   @staticmethod
   def estimate_tokens(messages: list[dict[str, Any]]) -> int:
-    return (
-        sum(
-            len(json.dumps({k: v for k, v in m.items() if k != "output_items"}))
-            for m in messages
-        )
-        // 4
-    )
+    total_chars = 0
+    for m in messages:
+      clean: dict[str, Any] = {}
+      for k, v in m.items():
+        if k == "output_items":
+          continue
+        if k == "content" and isinstance(v, list):
+          est_blocks = []
+          for blk in v:
+            if isinstance(blk, dict) and blk.get("type") == "image_url":
+              est_blocks.append({"type": "text", "text": _IMAGE_ESTIMATE_PLACEHOLDER})
+            else:
+              est_blocks.append(blk)
+          clean[k] = est_blocks
+        else:
+          clean[k] = v
+      total_chars += len(json.dumps(clean))
+    return total_chars // 4
 
   def _learn_context(
       self, error: str, messages: list[dict[str, Any]] | None = None
@@ -496,6 +565,21 @@ class ModelClient:
     ):
       return False
     self.allow_effort = False
+    return True
+
+  def _strip_images(self, error: str, messages: list[dict[str, Any]]) -> bool:
+    has_images = any(
+        isinstance(m.get("content"), list)
+        and any(isinstance(b, dict) and b.get("type") == "image_url" for b in m["content"])
+        for m in messages
+    )
+    if not has_images or not (IMAGE_UNSUPPORTED.search(error) or self.allow_images):
+      return False
+    replaced = strip_images_from_messages(messages)
+    if not replaced:
+      return False
+    self.allow_images = False
+    self.set_prompt_tokens(messages, self.estimate_tokens(messages))
     return True
 
   def _shrink_output(self, error: str) -> bool:
@@ -561,6 +645,8 @@ class ModelClient:
     left = self.session.time_left()
     if left is not None and left <= reserve_sec:
       raise CutOff()
+    if not self.allow_images:
+      strip_images_from_messages(messages)
     self.max_output = self.output_limit(messages)
     reply = Reply()
 
@@ -797,6 +883,7 @@ class ModelClient:
         or self._use_max_tokens(error)
         or self._drop_effort(error, sent_effort=sent_effort)
         or self._shrink_output(error)
+        or self._strip_images(error, messages)
     )
 
   @staticmethod

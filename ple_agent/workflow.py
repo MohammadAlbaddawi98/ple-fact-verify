@@ -9,6 +9,7 @@ Supports three matched experimental modes controlled via `HARNESS_MODE`:
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import json
 import re
@@ -206,6 +207,40 @@ def should_trigger_repair(
   if assessment.minor_count > 0:
     return False, "only minor findings; stopping to preserve passing hard gates"
   return False, "no actionable defects"
+
+
+def _prune_old_images(messages: list[dict[str, Any]], keep_last: int = 4) -> int:
+  """Keeps raw `image_url` blocks in the newest `keep_last` image messages and strips older ones."""
+  kept = 0
+  replaced = 0
+  for m in reversed(messages):
+    content = m.get("content")
+    if not isinstance(content, list):
+      continue
+    has_img = any(
+        isinstance(blk, dict) and blk.get("type") == "image_url"
+        for blk in content
+    )
+    if not has_img:
+      continue
+    if kept < keep_last:
+      kept += 1
+      continue
+    new_blocks: list[Any] = []
+    for blk in content:
+      if isinstance(blk, dict) and blk.get("type") == "image_url":
+        new_blocks.append({
+            "type": "text",
+            "text": (
+                "[earlier image compacted to save bandwidth; call view_image"
+                " again if needed]"
+            ),
+        })
+        replaced += 1
+      else:
+        new_blocks.append(blk)
+    m["content"] = new_blocks
+  return replaced
 
 
 def _shrink_executed_tool_calls(msg: dict[str, Any], limit: int = 4000) -> bool:
@@ -725,25 +760,27 @@ class WorkflowRunner:
         await self.tools.take_snapshot(f"post_repair_{round_idx + 1}")
         last_accepted_snap = self.state.snapshots[-1]
 
-      # Bounded surgical export-fix pass when repair preserved/created valid
-      # deliverables but deterministic export/IFC/PDF/XLSX defects remain.
-      if (
-          post_hard
-          and self._has_time_for(self.finish_margin + 90.0)
-      ):
+      # Convergence-gated deterministic export-fix loop: allow up to 2 surgical
+      # passes ONLY while hard export/IFC/PDF/XLSX defects strictly decrease
+      # (preserves MAX_REPAIR_ROUNDS=1 for subjective/rubric reviews).
+      prev_fix_hard = list(post_hard)
+      cur_fix_paths = set(post_paths)
+      for fix_pass in range(1, 3):
+        if not prev_fix_hard or not self._has_time_for(self.finish_margin + 90.0):
+          break
         await self.session.log(
-            f"export-fix pass triggered ({len(post_hard)} remaining hard defect(s); {rb_reason})"
+            f"export-fix pass triggered (pass {fix_pass}/2, {len(prev_fix_hard)} remaining hard defect(s))"
         )
         pre_fix_snap = last_accepted_snap
-        pre_fix_paths = set(post_paths)
-        pre_fix_hard = list(post_hard)
+        pre_fix_paths = set(cur_fix_paths)
+        pre_fix_hard = list(prev_fix_hard)
         pre_fix_summary = summary
         fix_msg = prompts.REPAIR_PROMPT_TEMPLATE.format(
             verdict=(
                 "Deterministic export audit still reports actionable hard"
-                " defects after repair."
+                f" defects after repair (export-fix pass {fix_pass}/2)."
             ),
-            audit_section=f"## Latest Deterministic Export Audit\n{post_audit_summary}",
+            audit_section=f"## Latest Deterministic Export Audit\n{audit_summary}",
         )
         work_messages.append({"role": "user", "content": fix_msg})
         fix_summary = await self._run_loop(
@@ -753,7 +790,7 @@ class WorkflowRunner:
             role="repair",
             read_only=False,
             update_final=True,
-            max_turns=8,
+            max_turns=10,
         )
         post_audit2, post_audit_summary2 = await self.tools.run_audit()
         post_hard2 = list(post_audit2.get("hard_defects") or [])
@@ -772,15 +809,22 @@ class WorkflowRunner:
           )
           self.session.final_message = pre_fix_summary
           await self.session.log(
-              f"ROLLBACK triggered (export-fix): {rb_reason2}. {rb_msg2}"
+              f"ROLLBACK triggered (export-fix {fix_pass}): {rb_reason2}. {rb_msg2}"
           )
           audit_report, audit_summary = await self.tools.run_audit(discover=False)
-        else:
-          summary = fix_summary or summary
-          audit_report, audit_summary = post_audit2, post_audit_summary2
-          if self.state.candidate_deliverable_paths():
-            await self.tools.take_snapshot(f"post_exportfix_{round_idx + 1}")
-            last_accepted_snap = self.state.snapshots[-1]
+          break
+        summary = fix_summary or summary
+        audit_report, audit_summary = post_audit2, post_audit_summary2
+        if self.state.candidate_deliverable_paths():
+          await self.tools.take_snapshot(f"post_exportfix_{round_idx + 1}_{fix_pass}")
+          last_accepted_snap = self.state.snapshots[-1]
+        if len(post_hard2) >= len(pre_fix_hard):
+          await self.session.log(
+              f"export-fix pass {fix_pass} stopped: hard defects did not decrease ({len(pre_fix_hard)} -> {len(post_hard2)})"
+          )
+          break
+        prev_fix_hard = post_hard2
+        cur_fix_paths = set(post_paths2)
 
     return summary
 
@@ -892,13 +936,33 @@ class WorkflowRunner:
         continue
 
       nudges, head = 0, ""
-      for call, args in zip(reply.calls.values(), parsed_args):
-        if isinstance(args, dict):
-          result = await self.tools.execute(
-              call["name"], args, read_only=read_only
+      calls = list(reply.calls.values())
+      all_parallel_safe = (
+          len(calls) > 1
+          and all(
+              isinstance(a, dict) and self.tools.is_parallel_safe_tool(c["name"], a)
+              for c, a in zip(calls, parsed_args)
           )
-        else:
-          result = args
+      )
+      if all_parallel_safe:
+        exec_results = await asyncio.gather(*(
+            self.tools.execute_with_attachments(c["name"], a, read_only=read_only)
+            for c, a in zip(calls, parsed_args)
+        ))
+      else:
+        exec_results = []
+        for call, args in zip(calls, parsed_args):
+          if isinstance(args, dict):
+            exec_results.append(
+                await self.tools.execute_with_attachments(
+                    call["name"], args, read_only=read_only
+                )
+            )
+          else:
+            exec_results.append((args, []))
+
+      pending_images: list[dict[str, Any]] = []
+      for call, args, (result, atts) in zip(calls, parsed_args, exec_results):
         if reply.finish == "length" and isinstance(args, str):
           result += (
               f" Output hit {self.client.max_output} tokens; write large files"
@@ -907,6 +971,8 @@ class WorkflowRunner:
         messages.append(
             {"role": "tool", "tool_call_id": call["id"], "content": result}
         )
+        if atts:
+          pending_images.extend(atts)
 
       left = self.session.time_left()
       if left is not None:
@@ -915,6 +981,23 @@ class WorkflowRunner:
         messages[-1]["content"] += (
             f"\n[{step_left} min left in phase; {total_left} min total]"
         )
+
+      if pending_images and self.client.allow_images:
+        labels = "; ".join(str(att.get("label") or "image") for att in pending_images)
+        content_blocks: list[dict[str, Any]] = [{
+            "type": "text",
+            "text": f"Visual image attachment(s) from view_image: {labels}",
+        }]
+        for att in pending_images:
+          content_blocks.append({
+              "type": "image_url",
+              "image_url": {
+                  "url": f"data:{att['mime']};base64,{att['b64']}",
+                  "detail": str(att.get("detail") or "high"),
+              },
+          })
+        messages.append({"role": "user", "content": content_blocks})
+        _prune_old_images(messages, keep_last=4)
 
       if self.client.prompt_tokens_for(messages) > self.client.compact_threshold():
         await self._compact(messages, tools=tools, force=False)
@@ -973,6 +1056,15 @@ class WorkflowRunner:
         (i, m) for i, m in enumerate(messages) if m.get("role") == "tool"
     ]
     cuts = 0
+    pruned_imgs = _prune_old_images(messages, keep_last=0 if force else 2)
+    if pruned_imgs:
+      await self.session.log(f"compaction: pruned {pruned_imgs} older image attachment(s)")
+      self.client.set_prompt_tokens(messages, self.client.estimate_tokens(messages))
+      if force and (
+          not self.client.context_window
+          or self.client.prompt_tokens_for(messages) <= self.client.compact_threshold()
+      ):
+        return True
     size = max(
         self.client.estimate_tokens(messages),
         self.client.prompt_tokens_for(messages) if force else 0,

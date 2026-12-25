@@ -69,10 +69,17 @@ class Config:
       effort = "default"
     # Gemini 4 caps output tokens at 65,536 (docs/models.md).
     max_out_cap = 65536 if "gemini" in model_low else 128000
-    max_output_tokens = _int_env("MAX_OUTPUT_TOKENS", 32000, 1024, max_out_cap)
+    default_max_out = (
+        65536
+        if any(k in model_low for k in ("gemini-4", "gemini-3.8", "gemini-3"))
+        else 32000
+    )
+    max_output_tokens = _int_env("MAX_OUTPUT_TOKENS", default_max_out, 1024, max_out_cap)
     if "gpt-oss" in model_low:
       default_compact = 90000
-    elif any(k in model_low for k in ("gemini-4", "gemini-3.8", "gemini-3", "claude")):
+    elif any(k in model_low for k in ("gemini-4", "gemini-3.8", "gemini-3")):
+      default_compact = 780000
+    elif "claude" in model_low:
       default_compact = 450000
     else:
       default_compact = 160000
@@ -92,15 +99,15 @@ class Config:
         adaptive_effort=_bool_env("ADAPTIVE_EFFORT", True),
         finish_margin_sec=_int_env("FINISH_MARGIN_SEC", 180, 15, 900),
         verify_reserve_share=0.22,
-        tool_result_chars=_int_env("TOOL_RESULT_CHARS", 20000, 4000, 80000),
+        tool_result_chars=_int_env("TOOL_RESULT_CHARS", 36000, 4000, 80000),
         direct_mcp_chars=40000,
         max_tools=128,
         keep_recent_results=12,
         loop_repeat_limit=_int_env("LOOP_REPEAT_LIMIT", 4, 2, 10),
-        max_turns_per_phase=_int_env("MAX_TURNS_PER_PHASE", 120, 10, 500),
+        max_turns_per_phase=_int_env("MAX_TURNS_PER_PHASE", 280, 10, 500),
         max_blind_spec_turns=_int_env("MAX_BLIND_SPEC_TURNS", 10, 2, 60),
-        max_verifier_turns=_int_env("MAX_VERIFIER_TURNS", 24, 4, 100),
-        max_repair_turns=_int_env("MAX_REPAIR_TURNS", 35, 4, 120),
+        max_verifier_turns=_int_env("MAX_VERIFIER_TURNS", 36, 4, 100),
+        max_repair_turns=_int_env("MAX_REPAIR_TURNS", 50, 4, 120),
         log_level=os.environ.get("LOG_LEVEL", "info").strip().lower(),
     )
 

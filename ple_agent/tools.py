@@ -8,6 +8,7 @@ reopened-deliverable auditing.
 from __future__ import annotations
 
 import asyncio
+import base64
 import io
 import json
 import posixpath
@@ -64,11 +65,49 @@ BASE_READ_TOOLS = [
     ),
     tool_spec(
         "read_file",
-        "Read a UTF-8 text file from the task container. NEVER use on binary"
-        " files (.xlsx, .pdf, .docx, .zip, .ifc, .dxf, images); inspect binary"
-        " files via bash with python3.",
+        "Read a UTF-8 text file from the task container. Optional 1-based offset"
+        " and limit return line-numbered slices for long files. NEVER use on"
+        " binary files (.xlsx, .pdf, .docx, .zip, .ifc, .dxf, images); use"
+        " view_image for images/PDF drawing pages and bash with python3 for"
+        " other binary files.",
         ["path"],
         path={"type": "string"},
+        offset={
+            "type": "integer",
+            "description": "Optional 1-based first line number to return.",
+        },
+        limit={
+            "type": "integer",
+            "description": "Optional max lines to return (default 2000 when offset is set).",
+        },
+    ),
+    tool_spec(
+        "view_image",
+        "Inspect an image (.png, .jpg, .jpeg, .gif, .webp, .bmp, .tif) or"
+        " render a PDF page visually via multimodal input. Use `page` (1-based)"
+        " and optional normalized `crop=[x0, y0, x1, y1]` (0..1) to read"
+        " framing grids, openings, title blocks, single-line diagrams, or QA"
+        " rendered deliverable pages.",
+        ["path"],
+        path={"type": "string"},
+        page={
+            "type": "integer",
+            "description": "1-based PDF page number (default 1; ignored for images).",
+        },
+        dpi={
+            "type": "integer",
+            "description": "PDF render resolution DPI, 72..300 (default 150).",
+        },
+        crop={
+            "type": "array",
+            "items": {"type": "number"},
+            "description": "Optional normalized crop rectangle [x0, y0, x1, y1] in 0..1.",
+        },
+        detail={
+            "type": "string",
+            "enum": ["auto", "low", "high"],
+            "description": "Vision detail level (default 'high').",
+        },
     ),
     tool_spec(
         "audit_deliverables",
@@ -249,6 +288,16 @@ BINARY_EXTENSIONS = frozenset({
     ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tif", ".tiff", ".webp",
     ".dwg", ".rvt", ".bin", ".tar", ".gz", ".7z", ".sqlite", ".db", ".parquet",
 })
+IMAGE_EXTENSIONS = frozenset({
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tif", ".tiff",
+})
+DIRECT_IMAGE_MAGIC = (
+    (b"\x89PNG", "image/png"),
+    (b"\xff\xd8\xff", "image/jpeg"),
+    (b"GIF8", "image/gif"),
+    (b"RIFF", "image/webp"),
+)
+MAX_VIEW_IMAGE_BYTES = 4 * 1024 * 1024
 
 _REQ_FIELDS = frozenset({
     "req_id",
@@ -580,17 +629,24 @@ class ToolExecutor:
           if validators
           else ""
       )
+      src_docs = [str(p) for p in (data.get("source_documents") or [])[:30]]
+      src_doc_section = (
+          "\n- Source Project Documents (scan ALL when building constraint registers/schedules/reviews):\n"
+          + "\n".join(f"  - {p}" for p in src_docs)
+          if src_docs
+          else ""
+      )
       summary = (
           f"Container Preflight Inventory (Python {data.get('python', '?')},"
           f" free_disk={data.get('free_disk_mb', '?')} MB):\n"
           f"- Installed Python libs: {pkgs}\n"
           f"- CLI tools: {cli}\n"
           f"{proj_line}"
-          f"{tmpl_section}{rev_section}{stub_section}{validator_section}"
+          f"{tmpl_section}{rev_section}{stub_section}{validator_section}{src_doc_section}"
           f"\n- Initial files under {self.session.workdir}"
           f" (and /filesystem if present):\n{entries_str}"
       )
-      self.state.preflight_summary = summary[:6000]
+      self.state.preflight_summary = summary[:6500]
       return self.state.preflight_summary
     except Exception as exc:  # pylint: disable=broad-exception-caught
       await self.session.log(f"preflight skipped: {exc}")
@@ -981,16 +1037,45 @@ class ToolExecutor:
       found.pop()
     return "\n\n".join(found)
 
+  def is_parallel_safe_tool(self, name: str, args: dict[str, Any]) -> bool:
+    """Returns True only for strictly read-only, non-bash calls safe to run concurrently."""
+    if name in ("read_file", "view_image", "engineering_check", "mcp_find"):
+      return True
+    if name in self.mcp_map:
+      ann = self.mcp_map[name][1].get("annotations")
+      return not self.state.actions.is_mutating_tool(
+          name, ann if isinstance(ann, dict) else None
+      )
+    if name == "mcp_call":
+      target = str(args.get("tool") or "").strip()
+      if target in self.mcp_map:
+        ann = self.mcp_map[target][1].get("annotations")
+        return not self.state.actions.is_mutating_tool(
+            target, ann if isinstance(ann, dict) else None
+        )
+    return False
+
   async def execute(
       self, name: str, args: dict[str, Any], *, read_only: bool = False
   ) -> str:
     """Dispatches a tool call, enforcing read-only mode, idempotency, and loop guard."""
+    text, _ = await self.execute_with_attachments(name, args, read_only=read_only)
+    return text
+
+  async def execute_with_attachments(
+      self, name: str, args: dict[str, Any], *, read_only: bool = False
+  ) -> tuple[str, list[dict[str, Any]]]:
+    """Dispatches a tool call and returns `(clipped_text, image_attachments)`."""
     await self.session.log(
         f"{'[verify] ' if read_only else ''}{name} {json.dumps(args)[:350]}"
     )
     failed = False
+    attachments: list[dict[str, Any]] = []
     try:
-      out = await self._dispatch(name, args, read_only=read_only)
+      if name == "view_image":
+        out, attachments = await self._view_image(args)
+      else:
+        out = await self._dispatch(name, args, read_only=read_only)
       if out.startswith("error:") or (
           out.startswith("exit code ") and not out.startswith("exit code 0")
       ):
@@ -1012,7 +1097,7 @@ class ToolExecutor:
     loop_hint = self.state.loop_detector.observe(name, args, failed=failed)
     if loop_hint:
       clipped = f"{clipped}\n\n{loop_hint}"
-    return clipped
+    return clipped, attachments
 
   async def _dispatch(
       self, name: str, args: dict[str, Any], *, read_only: bool
@@ -1063,7 +1148,11 @@ class ToolExecutor:
           str(args["command"]), int(args.get("timeout_sec") or 120)
       )
     if name == "read_file":
-      return await self._read_file(str(args["path"]))
+      return await self._read_file(
+          str(args["path"]),
+          offset=args.get("offset"),
+          limit=args.get("limit"),
+      )
     if name == "audit_deliverables":
       raw_paths = args.get("paths")
       if isinstance(raw_paths, str) and raw_paths.strip():
@@ -1221,10 +1310,21 @@ class ToolExecutor:
         f"{res['output'] or '(no output)'}"
     )
 
-  async def _read_file(self, path: str) -> str:
+  async def _read_file(
+      self,
+      path: str,
+      offset: int | None = None,
+      limit: int | None = None,
+  ) -> str:
     resolved = self.resolve_path(path)
     ext = posixpath.splitext(resolved)[1].lower()
     if ext in BINARY_EXTENSIONS:
+      if ext in IMAGE_EXTENSIONS or ext == ".pdf":
+        return (
+            f"{resolved} is a binary {ext} file; use `view_image` to inspect it"
+            " visually or use bash (python3 with openpyxl/pymupdf/python-docx/"
+            "zipfile/etc.) instead of read_file."
+        )
       return (
           f"{resolved} is a binary {ext} file; inspect with bash"
           " (python3 with openpyxl/pymupdf/python-docx/zipfile/etc.)"
@@ -1236,7 +1336,128 @@ class ToolExecutor:
           f"{resolved} is a binary file ({len(data)} bytes); inspect with bash"
           " (python3, openpyxl, pypdf, unzip -l, ...)"
       )
-    return data.decode("utf-8", "replace") or "(empty file)"
+    decoded = data.decode("utf-8", "replace")
+    if offset is None and limit is None:
+      return decoded or "(empty file)"
+    lines = decoded.splitlines()
+    if not lines:
+      return f"{resolved} is empty"
+    start = taskbridge.positive_int(offset if offset is not None else 1, 1)
+    if start > len(lines):
+      return (
+          f"{resolved} has {len(lines)} line{'' if len(lines) == 1 else 's'};"
+          f" offset {start} is past the end"
+      )
+    count = taskbridge.positive_int(limit if limit is not None else 2000, 2000)
+    shown = lines[start - 1 : start - 1 + count]
+    body = "\n".join(f"{n:6d}\t{line}" for n, line in enumerate(shown, start))
+    more = (
+        f"\n[lines {start}-{start + len(shown) - 1} of {len(lines)}]"
+        if len(shown) < len(lines)
+        else ""
+    )
+    return body + more
+
+  @staticmethod
+  def _detect_image_mime(data: bytes) -> str | None:
+    for magic, mime in DIRECT_IMAGE_MAGIC:
+      if data.startswith(magic):
+        if mime == "image/webp" and data[8:12] != b"WEBP":
+          return None
+        return mime
+    return None
+
+  async def _view_image(
+      self, args: dict[str, Any]
+  ) -> tuple[str, list[dict[str, Any]]]:
+    raw_path = str(args.get("path") or "").strip()
+    if not raw_path:
+      return "error: view_image requires 'path'", []
+    resolved = self.resolve_path(raw_path)
+    ext = posixpath.splitext(resolved)[1].lower()
+    if ext not in IMAGE_EXTENSIONS and ext != ".pdf":
+      return (
+          f"error: view_image supports images ({', '.join(sorted(IMAGE_EXTENSIONS))})"
+          f" and .pdf; got {ext or '(no extension)'} for {resolved}",
+          [],
+      )
+    page = max(1, int(args.get("page") or 1))
+    dpi = max(72, min(300, int(args.get("dpi") or 150)))
+    raw_detail = str(args.get("detail") or "high").strip().lower()
+    detail = raw_detail if raw_detail in ("auto", "low", "high") else "high"
+    raw_crop = args.get("crop")
+    crop: list[float] | None = None
+    if raw_crop is not None:
+      if not isinstance(raw_crop, list) or len(raw_crop) != 4:
+        return "error: crop must be a 4-element array [x0, y0, x1, y1] in 0..1", []
+      try:
+        x0, y0, x1, y1 = [float(v) for v in raw_crop]
+      except (TypeError, ValueError):
+        return "error: crop coordinates must be numbers in 0..1", []
+      if not (0.0 <= x0 < x1 <= 1.0 and 0.0 <= y0 < y1 <= 1.0):
+        return "error: crop must satisfy 0 <= x0 < x1 <= 1 and 0 <= y0 < y1 <= 1", []
+      crop = [x0, y0, x1, y1]
+
+    # Fast path: direct standard raster image without crop and within size cap.
+    if ext in (".png", ".jpg", ".jpeg", ".gif", ".webp") and crop is None:
+      try:
+        raw_bytes = await self.session.read_file(resolved)
+      except taskbridge.TaskError as exc:
+        return f"error: could not read {resolved}: {exc}", []
+      mime = self._detect_image_mime(raw_bytes)
+      if mime and 0 < len(raw_bytes) <= MAX_VIEW_IMAGE_BYTES:
+        b64 = base64.b64encode(raw_bytes).decode("ascii")
+        meta = f"Attached image {resolved} ({mime}, {len(raw_bytes)} bytes, detail={detail})."
+        return meta, [{"mime": mime, "b64": b64, "detail": detail, "label": resolved}]
+
+    # Render PDF page, crop, convert BMP/TIFF, or downscale oversized image in container.
+    cmd = audit.build_render_image_command(
+        resolved,
+        self.state.scratch_dir,
+        page=page,
+        dpi=dpi,
+        crop=crop,
+        max_bytes=3_500_000,
+    )
+    res = await self.session.exec(cmd, timeout_sec=45)
+    if res.get("exit_code") != 0:
+      return f"error: image render failed: {(res.get('output') or '')[:300]}", []
+    lines = [ln.strip() for ln in (res.get("output") or "").splitlines() if ln.strip()]
+    if not lines:
+      return "error: image renderer returned empty output", []
+    try:
+      info = json.loads(lines[-1])
+    except ValueError:
+      return f"error: unreadable image renderer output: {lines[-1][:200]}", []
+    if not info.get("ok"):
+      return f"error: {info.get('error') or 'failed to render image'}", []
+    tmp_path = str(info["tmp_path"])
+    try:
+      img_bytes = await self.session.read_file(tmp_path)
+    finally:
+      if tmp_path.startswith("/tmp/"):
+        try:
+          await self.session.exec(f"rm -f {shlex.quote(tmp_path)}", timeout_sec=10)
+        except Exception:  # pylint: disable=broad-exception-caught
+          pass
+    if not img_bytes or len(img_bytes) > MAX_VIEW_IMAGE_BYTES:
+      return (
+          f"error: rendered image size ({len(img_bytes)} bytes) outside allowed limit"
+          f" (1..{MAX_VIEW_IMAGE_BYTES} bytes)",
+          [],
+      )
+    mime = str(info.get("mime") or self._detect_image_mime(img_bytes) or "image/png")
+    b64 = base64.b64encode(img_bytes).decode("ascii")
+    w = info.get("width", "?")
+    h = info.get("height", "?")
+    pages = info.get("pages", 1)
+    lbl = (
+        f"{resolved} (page {page}/{pages}"
+        + (f", crop={crop}" if crop else "")
+        + f", {w}x{h}, {mime}, {len(img_bytes)} bytes)"
+    )
+    meta = f"Attached rendered image: {lbl}."
+    return meta, [{"mime": mime, "b64": b64, "detail": detail, "label": lbl}]
 
   async def _atomic_write_text(self, resolved: str, content: str) -> int:
     """Writes text atomically via same-directory temp file + POSIX mv."""

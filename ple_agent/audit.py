@@ -66,6 +66,7 @@ out = {
     "revision_signals": [],
     "starter_stubs": [],
     "validator_scripts": [],
+    "source_documents": [],
 }
 
 SKIP_DIRS = {"__pycache__", "node_modules", ".git", ".venv", "venv"}
@@ -79,6 +80,7 @@ VALIDATOR_SCRIPT_RE = re.compile(
 )
 VALIDATOR_EXTS = {".py", ".sh"}
 STUB_EXTS = {".py", ".ifc", ".dxf", ".xlsx", ".docx", ".csv", ".json"}
+SOURCE_DOC_EXTS = {".pdf", ".xlsx", ".xls", ".csv", ".docx", ".ifc", ".dxf", ".json", ".md", ".txt"}
 _tmpl_candidates = []
 
 roots = []
@@ -138,6 +140,16 @@ for root in roots:
                 and "/output/" not in full_low
             ):
                 out["validator_scripts"].append(full_norm)
+            elif (
+                len(out["source_documents"]) < 40
+                and ext in SOURCE_DOC_EXTS
+                and "/submission/" not in full_low
+                and "/output/" not in full_low
+                and "/template/" not in full_low
+                and "/templates/" not in full_low
+                and not full_low.startswith("/tmp/")
+            ):
+                out["source_documents"].append(full_norm)
             if (
                 (ext in (".xlsx", ".csv") and 0 < size <= 10 * 1024 * 1024)
                 or (ext == ".json" and 0 < size <= 2 * 1024 * 1024)
@@ -346,6 +358,11 @@ TEMPLATE_CHOICE_RE = re.compile(
 )
 REGISTER_NAME_RE = re.compile(r"register|schedule|matrix|compliance|findings|constraint", re.I)
 CONSTRAINT_REG_RE = re.compile(r"constraint|compliance|register|findings", re.I)
+SOURCE_DOC_COL_RE = re.compile(r"(?:source|doc(?:ument)?|ref(?:erence)?|drawing|spec)", re.I)
+INFORMAL_DOC_NICKNAME_RE = re.compile(
+    r"^(?:ahj|criteria|design\s+criteria|spec|specification|project\s+spec|drawing|drawings|code|codes|memo|plan|plans|report|various|multiple|tbd|n/?a|general|standard)$",
+    re.I,
+)
 STRAY_SCRATCH_RE = re.compile(r"^(?:debug|tmp_|temp_|scratch|test_.*|.*_debug|.*_scratch|.*\.bak$|.*\.tmp$)", re.I)
 SUBSTANTIVE_PDF_RE = re.compile(r"(?:calc|memo|report|validation|review|basis|study)", re.I)
 OPTIONAL_COL_RE = re.compile(
@@ -484,6 +501,8 @@ def audit_xlsx(path, label):
                 add_warning(label, "HIDDEN_SHEET", f"Sheet '{name}' is hidden ({ws_f.sheet_state})")
             header_map = {}
             col_populated = {}
+            nickname_hits = []
+            is_constraint_sheet = bool(CONSTRAINT_REG_RE.search(f"{label} {name}"))
             data_rows = 0
             for r_idx, (row_f, row_v) in enumerate(
                 itertools.zip_longest(
@@ -517,6 +536,17 @@ def audit_xlsx(path, label):
                             row_has_data = True
                             if c_idx in col_populated:
                                 col_populated[c_idx] += 1
+                            if (
+                                is_constraint_sheet
+                                and len(nickname_hits) < 6
+                                and c_idx in header_map
+                                and SOURCE_DOC_COL_RE.search(header_map[c_idx])
+                                and not OPTIONAL_COL_RE.search(header_map[c_idx])
+                                and isinstance(eff, str)
+                            ):
+                                eff_s = eff.strip()
+                                if eff_s and INFORMAL_DOC_NICKNAME_RE.fullmatch(eff_s):
+                                    nickname_hits.append(f"{coord}='{eff_s}'")
                     formula_text = None
                     if isinstance(vf, str) and vf.startswith("="):
                         formula_text = vf
@@ -579,7 +609,7 @@ def audit_xlsx(path, label):
                             f"{name}!'{hdr}' ({blank}/{data_rows} data rows blank)"
                         )
             if (
-                CONSTRAINT_REG_RE.search(f"{label} {name}")
+                is_constraint_sheet
                 and len(header_map) >= 3
                 and 0 < data_rows < 15
             ):
@@ -587,6 +617,12 @@ def audit_xlsx(path, label):
                     label,
                     "REGISTER_LOW_COVERAGE_WARNING",
                     f"Register/compliance sheet '{name}' has only {data_rows} populated data row(s); verify EVERY governing constraint, code clause, catalog limit, and site/RFI finding used in your calculations is traced with verbatim source IDs (do not pad speculative rows).",
+                )
+            if is_constraint_sheet and data_rows >= 3 and nickname_hits:
+                add_warning(
+                    label,
+                    "REGISTER_NICKNAME_WARNING",
+                    f"Register/compliance sheet '{name}' uses informal source/document nickname(s) ({', '.join(nickname_hits[:6])}); replace with verbatim official document numbers/filenames/drawing IDs to protect register precision.",
                 )
             sheet_headers_norm[str(name).strip().lower()] = {
                 h.strip().lower() for h in header_map.values() if h.strip()
@@ -1000,6 +1036,8 @@ def audit_csv(path, label):
                     headers[c_idx] = hs
                     populated[c_idx] = 0
             data_rows = 0
+            nickname_hits = []
+            is_constraint_csv = bool(CONSTRAINT_REG_RE.search(label))
             for r_idx, row in enumerate(rows[1:], 2):
                 if any(str(cell or "").strip() != "" for cell in row):
                     data_rows += 1
@@ -1012,6 +1050,15 @@ def audit_csv(path, label):
                                 TEMPLATE_ANGLE_RE.search(cs) or TEMPLATE_CHOICE_RE.fullmatch(cs)
                             ):
                                 tmpl_hits.append(f"R{r_idx}C{c_idx + 1}={cs[:60]}")
+                            if (
+                                is_constraint_csv
+                                and len(nickname_hits) < 6
+                                and c_idx in headers
+                                and SOURCE_DOC_COL_RE.search(headers[c_idx])
+                                and not OPTIONAL_COL_RE.search(headers[c_idx])
+                                and INFORMAL_DOC_NICKNAME_RE.fullmatch(cs)
+                            ):
+                                nickname_hits.append(f"R{r_idx}C{c_idx + 1}='{cs}'")
             if tmpl_hits:
                 add_defect(label, "CSV_TEMPLATE_PLACEHOLDER", f"Unfilled template placeholder(s) remain: {tmpl_hits[:8]}")
             if REGISTER_NAME_RE.search(label) and data_rows >= 5 and len(headers) >= 3:
@@ -1029,7 +1076,7 @@ def audit_csv(path, label):
                         f"Register/schedule column(s) >=80% blank (check for shifted columns or omitted fields): {blank_cols[:6]}",
                     )
             if (
-                CONSTRAINT_REG_RE.search(label)
+                is_constraint_csv
                 and len(headers) >= 3
                 and 0 < data_rows < 15
             ):
@@ -1037,6 +1084,12 @@ def audit_csv(path, label):
                     label,
                     "REGISTER_LOW_COVERAGE_WARNING",
                     f"Register/compliance sheet '{os.path.basename(label)}' has only {data_rows} populated data row(s); verify EVERY governing constraint, code clause, catalog limit, and site/RFI finding used in your calculations is traced with verbatim source IDs (do not pad speculative rows).",
+                )
+            if is_constraint_csv and data_rows >= 3 and nickname_hits:
+                add_warning(
+                    label,
+                    "REGISTER_NICKNAME_WARNING",
+                    f"Register/compliance CSV '{os.path.basename(label)}' uses informal source/document nickname(s) ({', '.join(nickname_hits[:6])}); replace with verbatim official document numbers/filenames/drawing IDs to protect register precision.",
                 )
             contract = _template_contract_for(label)
             if contract is not None and isinstance(contract["sheets"].get("_csv"), list):
@@ -1887,6 +1940,41 @@ _emit({"ran": True, "info": info, "defects": defects, "warnings": warnings, "geo
                         label,
                         "IFC_MEP_SAME_SERVICE_CLASH",
                         f"{len(same_clashes)}+ 3D same-service MEP-vs-MEP AABB overlap(s) (terminate branches cleanly at spine outer surface instead of penetrating through spine volume): {', '.join(same_clashes[:8])}",
+                    )
+            if len(mep_boxes_3d) >= 4:
+                by_cls = {}
+                for row in mep_boxes_3d:
+                    by_cls.setdefault(row[0], []).append(row)
+                isolated_segs = []
+                for ecls, grp in by_cls.items():
+                    if len(grp) < 4:
+                        continue
+                    for mi in range(len(grp)):
+                        _c1, n1, ax0, ay0, az0, ax1, ay1, az1 = grp[mi]
+                        d_min = float("inf")
+                        for mj in range(len(grp)):
+                            if mi == mj:
+                                continue
+                            _c2, _n2, cx0, cy0, cz0, cx1, cy1, cz1 = grp[mj]
+                            dx = max(0.0, ax0 - cx1, cx0 - ax1)
+                            dy = max(0.0, ay0 - cy1, cy0 - ay1)
+                            dz = max(0.0, az0 - cz1, cz0 - az1)
+                            dist = math.sqrt(dx * dx + dy * dy + dz * dz)
+                            if dist < d_min:
+                                d_min = dist
+                                if d_min <= 0.50:
+                                    break
+                        if d_min > 0.50:
+                            isolated_segs.append(f"{n1} ({ecls}, nearest={d_min:.2f}m)")
+                            if len(isolated_segs) >= 6:
+                                break
+                    if len(isolated_segs) >= 6:
+                        break
+                if isolated_segs:
+                    add_warning(
+                        label,
+                        "IFC_MEP_ISOLATED_SEGMENT_WARNING",
+                        f"{len(isolated_segs)}+ floating/isolated MEP segment(s) >0.50 m from nearest same-class neighbor (verify continuous routing from service entry to all consumers): {', '.join(isolated_segs[:6])}",
                     )
         for ws in psv_jsons:
             try:
@@ -2934,6 +3022,43 @@ def audit_ifc_bytes_locally(data: bytes, label: str) -> dict[str, Any]:
               "IFC_MEP_SAME_SERVICE_CLASH",
               f"{len(same_clashes)}+ 3D same-service MEP-vs-MEP AABB overlap(s) (terminate branches cleanly at spine outer surface instead of penetrating through spine volume): {', '.join(same_clashes[:8])}",
           )
+      if len(mep_boxes_3d) >= 4:
+        import math as _math  # pylint: disable=import-outside-toplevel
+
+        by_cls: dict[str, list[tuple[str, str, float, float, float, float, float, float]]] = {}
+        for row in mep_boxes_3d:
+          by_cls.setdefault(row[0], []).append(row)
+        isolated_segs: list[str] = []
+        for ecls, grp in by_cls.items():
+          if len(grp) < 4:
+            continue
+          for mi in range(len(grp)):
+            _c1, n1, ax0, ay0, az0, ax1, ay1, az1 = grp[mi]
+            d_min = float("inf")
+            for mj in range(len(grp)):
+              if mi == mj:
+                continue
+              _c2, _n2, cx0, cy0, cz0, cx1, cy1, cz1 = grp[mj]
+              dx = max(0.0, ax0 - cx1, cx0 - ax1)
+              dy = max(0.0, ay0 - cy1, cy0 - ay1)
+              dz = max(0.0, az0 - cz1, cz0 - az1)
+              dist = _math.sqrt(dx * dx + dy * dy + dz * dz)
+              if dist < d_min:
+                d_min = dist
+                if d_min <= 0.50:
+                  break
+            if d_min > 0.50:
+              isolated_segs.append(f"{n1} ({ecls}, nearest={d_min:.2f}m)")
+              if len(isolated_segs) >= 6:
+                break
+          if len(isolated_segs) >= 6:
+            break
+        if isolated_segs:
+          _add_warning(
+              label,
+              "IFC_MEP_ISOLATED_SEGMENT_WARNING",
+              f"{len(isolated_segs)}+ floating/isolated MEP segment(s) >0.50 m from nearest same-class neighbor (verify continuous routing from service entry to all consumers): {', '.join(isolated_segs[:6])}",
+          )
     except ImportError:
       pass
     except Exception as g_top_exc:  # pylint: disable=broad-exception-caught
@@ -3414,6 +3539,245 @@ for raw_p in cfg.get("paths") or []:
 print(json.dumps({"ok": True, "digests": digests}))
 """
   return _python_exec_cmd(py, payload_obj={"paths": paths})
+
+
+_RENDER_IMAGE_PY = r"""
+import base64, io, json, os, re, secrets, shutil, subprocess, sys
+
+raw_b64 = sys.stdin.read().strip() if len(sys.argv) > 1 and sys.argv[1] == "-" else sys.argv[1]
+cfg = json.loads(base64.b64decode(raw_b64).decode("utf-8"))
+path = str(cfg["path"])
+scratch_dir = str(cfg["scratch_dir"])
+page = max(1, int(cfg.get("page") or 1))
+dpi = max(72, min(300, int(cfg.get("dpi") or 150)))
+crop = cfg.get("crop")
+max_bytes = max(100_000, int(cfg.get("max_bytes") or 3_500_000))
+max_dim = max(256, int(cfg.get("max_dim") or 2048))
+
+def _fail(msg):
+    print(json.dumps({"ok": False, "error": str(msg)[:400]}))
+    sys.exit(0)
+
+if not os.path.isfile(path):
+    _fail(f"file not found: {path}")
+
+os.makedirs(scratch_dir, exist_ok=True)
+ext = os.path.splitext(path)[1].lower()
+crop_vals = None
+if isinstance(crop, (list, tuple)) and len(crop) == 4:
+    try:
+        x0, y0, x1, y1 = [float(v) for v in crop]
+        if 0.0 <= x0 < x1 <= 1.0 and 0.0 <= y0 < y1 <= 1.0:
+            crop_vals = (x0, y0, x1, y1)
+        else:
+            _fail(f"crop must satisfy 0 <= x0 < x1 <= 1 and 0 <= y0 < y1 <= 1 (got {crop})")
+    except (TypeError, ValueError):
+        _fail(f"invalid crop coordinates: {crop}")
+
+pages = 1
+raw_png = None
+raw_mime = "image/png"
+width = 0
+height = 0
+pil_img = None
+
+try:
+    from PIL import Image as _PILImage
+except ImportError:
+    _PILImage = None
+
+if ext == ".pdf":
+    rendered = False
+    try:
+        import fitz
+        doc = fitz.open(path)
+        try:
+            pages = len(doc)
+            if pages <= 0:
+                _fail("PDF has 0 pages")
+            if page > pages:
+                _fail(f"requested page {page} exceeds PDF page count ({pages})")
+            pg = doc[page - 1]
+            clip = None
+            if crop_vals is not None and _PILImage is None:
+                r = pg.rect
+                clip = fitz.Rect(
+                    r.x0 + r.width * crop_vals[0],
+                    r.y0 + r.height * crop_vals[1],
+                    r.x0 + r.width * crop_vals[2],
+                    r.y0 + r.height * crop_vals[3],
+                )
+            pix = pg.get_pixmap(dpi=dpi, clip=clip, alpha=False)
+            raw_png = pix.tobytes("png")
+            width, height = int(pix.width), int(pix.height)
+            rendered = True
+        finally:
+            doc.close()
+    except ImportError:
+        pass
+    except Exception as exc:
+        _fail(f"PyMuPDF failed to render PDF: {exc}")
+
+    if not rendered:
+        pdftoppm = shutil.which("pdftoppm")
+        if not pdftoppm:
+            _fail("Cannot render PDF: neither PyMuPDF (fitz) nor pdftoppm is installed in the task container.")
+        pdfinfo = shutil.which("pdfinfo")
+        if pdfinfo:
+            try:
+                ir = subprocess.run([pdfinfo, path], capture_output=True, text=True, timeout=15)
+                m = re.search(r"^Pages:\s*(\d+)", ir.stdout or "", re.M)
+                if m:
+                    pages = int(m.group(1))
+                    if page > pages:
+                        _fail(f"requested page {page} exceeds PDF page count ({pages})")
+            except Exception:
+                pass
+        stem = os.path.join(scratch_dir, f"ppm_{secrets.token_hex(6)}")
+        try:
+            pr = subprocess.run(
+                [pdftoppm, "-png", "-r", str(dpi), "-f", str(page), "-l", str(page), "-singlefile", path, stem],
+                capture_output=True, text=True, timeout=30,
+            )
+            ppm_out = stem + ".png"
+            if pr.returncode != 0 or not os.path.isfile(ppm_out):
+                _fail(f"pdftoppm failed (rc={pr.returncode}): {(pr.stderr or '')[:200]}")
+            with open(ppm_out, "rb") as fh:
+                raw_png = fh.read()
+            rendered = True
+        finally:
+            for cand in (stem + ".png",):
+                try:
+                    if os.path.exists(cand):
+                        os.unlink(cand)
+                except OSError:
+                    pass
+
+    if _PILImage is not None and raw_png is not None:
+        pil_img = _PILImage.open(io.BytesIO(raw_png))
+        pil_img.load()
+        width, height = pil_img.size
+        if crop_vals is not None:
+            x0, y0, x1, y1 = crop_vals
+            box = (
+                max(0, int(round(x0 * width))),
+                max(0, int(round(y0 * height))),
+                min(width, max(1, int(round(x1 * width)))),
+                min(height, max(1, int(round(y1 * height)))),
+            )
+            if box[2] > box[0] and box[3] > box[1]:
+                pil_img = pil_img.crop(box)
+                width, height = pil_img.size
+elif _PILImage is not None:
+    try:
+        pil_img = _PILImage.open(path)
+        pil_img.load()
+        width, height = pil_img.size
+        if crop_vals is not None:
+            x0, y0, x1, y1 = crop_vals
+            box = (
+                max(0, int(round(x0 * width))),
+                max(0, int(round(y0 * height))),
+                min(width, max(1, int(round(x1 * width)))),
+                min(height, max(1, int(round(y1 * height)))),
+            )
+            if box[2] > box[0] and box[3] > box[1]:
+                pil_img = pil_img.crop(box)
+                width, height = pil_img.size
+    except Exception as exc:
+        _fail(f"PIL failed to open image: {exc}")
+else:
+    if crop_vals is not None:
+        _fail("PIL (Pillow) is not installed in the task container; cannot crop image.")
+    with open(path, "rb") as fh:
+        raw_png = fh.read()
+    mime_map = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp"}
+    raw_mime = mime_map.get(ext, "image/png")
+
+out_bytes = None
+out_mime = raw_mime
+out_ext = ".png"
+if pil_img is not None:
+    w, h = pil_img.size
+    if max(w, h) > max_dim:
+        scale = float(max_dim) / float(max(w, h))
+        nw, nh = max(1, int(round(w * scale))), max(1, int(round(h * scale)))
+        resamp = getattr(getattr(_PILImage, "Resampling", _PILImage), "LANCZOS", 1)
+        pil_img = pil_img.resize((nw, nh), resamp)
+    width, height = pil_img.size
+    buf = io.BytesIO()
+    pil_img.save(buf, format="PNG", optimize=True)
+    out_bytes = buf.getvalue()
+    out_mime = "image/png"
+    out_ext = ".png"
+    if len(out_bytes) > max_bytes:
+        rgb = pil_img.convert("RGB")
+        for qual in (88, 72):
+            jbuf = io.BytesIO()
+            rgb.save(jbuf, format="JPEG", quality=qual, optimize=True)
+            cand = jbuf.getvalue()
+            out_bytes = cand
+            out_mime = "image/jpeg"
+            out_ext = ".jpg"
+            if len(out_bytes) <= max_bytes:
+                break
+        if len(out_bytes) > max_bytes:
+            w, h = rgb.size
+            scale = 0.65
+            resamp = getattr(getattr(_PILImage, "Resampling", _PILImage), "LANCZOS", 1)
+            rgb = rgb.resize((max(1, int(w * scale)), max(1, int(h * scale))), resamp)
+            width, height = rgb.size
+            jbuf = io.BytesIO()
+            rgb.save(jbuf, format="JPEG", quality=72, optimize=True)
+            out_bytes = jbuf.getvalue()
+else:
+    out_bytes = raw_png
+    out_ext = ".jpg" if out_mime == "image/jpeg" else ".png"
+
+if not out_bytes:
+    _fail("rendered image is empty")
+if len(out_bytes) > max_bytes:
+    _fail(f"image exceeds {max_bytes} bytes after compression ({len(out_bytes)} bytes); lower dpi or crop region")
+
+tmp_out = os.path.join(scratch_dir, f"view_{secrets.token_hex(6)}{out_ext}")
+with open(tmp_out, "wb") as fh:
+    fh.write(out_bytes)
+
+print(json.dumps({
+    "ok": True,
+    "tmp_path": tmp_out,
+    "mime": out_mime,
+    "width": int(width),
+    "height": int(height),
+    "pages": int(pages),
+    "bytes": len(out_bytes),
+}))
+"""
+
+
+def build_render_image_command(
+    path: str,
+    scratch_dir: str,
+    *,
+    page: int = 1,
+    dpi: int = 150,
+    crop: list[float] | None = None,
+    max_bytes: int = 3_500_000,
+    max_dim: int = 2048,
+) -> str:
+  """Returns a safe bash command rendering/cropping a PDF page or image into scratch."""
+  return _python_exec_cmd(
+      _RENDER_IMAGE_PY,
+      payload_obj={
+          "path": path,
+          "scratch_dir": scratch_dir,
+          "page": int(page),
+          "dpi": int(dpi),
+          "crop": crop,
+          "max_bytes": int(max_bytes),
+          "max_dim": int(max_dim),
+      },
+  )
 
 
 def build_cleanup_command(scratch_dir: str) -> str:

@@ -10,7 +10,7 @@ serve: /opt/harness/venv/bin/python {src}/serve.py
 env:
   HARNESS_MODE: "fact_verify"
   REASONING_EFFORT: "default"
-  MAX_OUTPUT_TOKENS: "32000"
+  MAX_OUTPUT_TOKENS: "65536"
   MAX_REPAIR_ROUNDS: "1"
   VERIFY_MIN_BUDGET_SEC: "900"
   BLIND_SPEC_FIRST: "0"
