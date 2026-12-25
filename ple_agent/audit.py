@@ -345,6 +345,7 @@ TEMPLATE_CHOICE_RE = re.compile(
     re.I,
 )
 REGISTER_NAME_RE = re.compile(r"register|schedule|matrix|compliance|findings|constraint", re.I)
+CONSTRAINT_REG_RE = re.compile(r"constraint|compliance|register|findings", re.I)
 OPTIONAL_COL_RE = re.compile(
     r"note|remark|comment|exception|waiver|override|resolution|action|owner|status|flag|warning|misc|other|url|link",
     re.I,
@@ -575,6 +576,16 @@ def audit_xlsx(path, label):
                         info["blank_register_columns"].append(
                             f"{name}!'{hdr}' ({blank}/{data_rows} data rows blank)"
                         )
+            if (
+                CONSTRAINT_REG_RE.search(f"{label} {name}")
+                and len(header_map) >= 3
+                and 0 < data_rows < 15
+            ):
+                add_warning(
+                    label,
+                    "REGISTER_LOW_COVERAGE_WARNING",
+                    f"Register/compliance sheet '{name}' has only {data_rows} populated data row(s); verify EVERY governing constraint, code clause, catalog limit, and site/RFI finding used in your calculations is traced with verbatim source IDs (do not pad speculative rows).",
+                )
             sheet_headers_norm[str(name).strip().lower()] = {
                 h.strip().lower() for h in header_map.values() if h.strip()
             }
@@ -1009,6 +1020,16 @@ def audit_csv(path, label):
                         "CSV_REGISTER_BLANK_COLUMN",
                         f"Register/schedule column(s) >=80% blank (check for shifted columns or omitted fields): {blank_cols[:6]}",
                     )
+            if (
+                CONSTRAINT_REG_RE.search(label)
+                and len(headers) >= 3
+                and 0 < data_rows < 15
+            ):
+                add_warning(
+                    label,
+                    "REGISTER_LOW_COVERAGE_WARNING",
+                    f"Register/compliance sheet '{os.path.basename(label)}' has only {data_rows} populated data row(s); verify EVERY governing constraint, code clause, catalog limit, and site/RFI finding used in your calculations is traced with verbatim source IDs (do not pad speculative rows).",
+                )
             contract = _template_contract_for(label)
             if contract is not None and isinstance(contract["sheets"].get("_csv"), list):
                 got_csv_hdrs = {h.strip().lower() for h in headers.values() if h.strip()}
@@ -1355,7 +1376,8 @@ def audit_ifc(path, label):
                 })
                 SKIP_GEOM_CLASSES = ("IfcOpeningElement", "IfcSpace", "IfcAnnotation", "IfcGrid")
                 MEP_CLASSES = frozenset({
-                    "IfcCableCarrierSegment", "IfcPipeSegment", "IfcDuctSegment", "IfcCableSegment",
+                    "IfcCableCarrierSegment", "IfcPipeSegment", "IfcDuctSegment",
+                    "IfcCableSegment", "IfcFlowSegment", "IfcDistributionFlowElement",
                 })
                 OBS_CLASSES = frozenset({
                     "IfcColumn", "IfcBeam", "IfcSlab", "IfcWall", "IfcWallStandardCase", "IfcFurniture",
@@ -1498,26 +1520,38 @@ def audit_ifc(path, label):
                 if len(mep_boxes_3d) >= 2:
                     clash_tol = 20.0 if length_prefix == "MILLI" else 0.02
                     xs_clashes = []
+                    same_clashes = []
                     for mi in range(len(mep_boxes_3d)):
                         c1, n1, ax0, ay0, az0, ax1, ay1, az1 = mep_boxes_3d[mi]
                         for mj in range(mi + 1, len(mep_boxes_3d)):
                             c2, n2, cx0, cy0, cz0, cx1, cy1, cz1 = mep_boxes_3d[mj]
-                            if c1 == c2:
+                            if c1 == c2 and len(same_clashes) >= 8:
+                                continue
+                            if c1 != c2 and len(xs_clashes) >= 8:
                                 continue
                             ox = min(ax1, cx1) - max(ax0, cx0)
                             oy = min(ay1, cy1) - max(ay0, cy0)
                             oz = min(az1, cz1) - max(az0, cz0)
                             if ox > clash_tol and oy > clash_tol and oz > clash_tol:
-                                xs_clashes.append(f"{n1} ({c1}) vs {n2} ({c2})")
-                                if len(xs_clashes) >= 8:
-                                    break
-                        if len(xs_clashes) >= 8:
+                                if c1 == c2:
+                                    same_clashes.append(f"{n1} x {n2} ({c1})")
+                                else:
+                                    xs_clashes.append(f"{n1} ({c1}) vs {n2} ({c2})")
+                            if len(xs_clashes) >= 8 and len(same_clashes) >= 8:
+                                break
+                        if len(xs_clashes) >= 8 and len(same_clashes) >= 8:
                             break
                     if xs_clashes:
                         add_defect(
                             label,
                             "IFC_MEP_CROSS_SERVICE_CLASH",
                             f"{len(xs_clashes)}+ 3D cross-service MEP-vs-MEP AABB clash(es): {', '.join(xs_clashes[:8])}",
+                        )
+                    if same_clashes:
+                        add_defect(
+                            label,
+                            "IFC_MEP_SAME_SERVICE_CLASH",
+                            f"{len(same_clashes)}+ 3D same-service MEP-vs-MEP AABB overlap(s) (terminate branches cleanly at spine outer surface instead of penetrating through spine volume): {', '.join(same_clashes[:8])}",
                         )
             except ImportError:
                 pass
@@ -2322,7 +2356,8 @@ def audit_ifc_bytes_locally(data: bytes, label: str) -> dict[str, Any]:
       })
       skip_classes = ("IfcOpeningElement", "IfcSpace", "IfcAnnotation", "IfcGrid")
       mep_classes = frozenset({
-          "IfcCableCarrierSegment", "IfcPipeSegment", "IfcDuctSegment", "IfcCableSegment",
+          "IfcCableCarrierSegment", "IfcPipeSegment", "IfcDuctSegment",
+          "IfcCableSegment", "IfcFlowSegment", "IfcDistributionFlowElement",
       })
       obs_classes = frozenset({
           "IfcColumn", "IfcBeam", "IfcSlab", "IfcWall", "IfcWallStandardCase", "IfcFurniture",
@@ -2496,26 +2531,38 @@ def audit_ifc_bytes_locally(data: bytes, label: str) -> dict[str, Any]:
       if len(mep_boxes_3d) >= 2:
         clash_tol = 20.0 if length_prefix == "MILLI" else 0.02
         xs_clashes: list[str] = []
+        same_clashes: list[str] = []
         for mi in range(len(mep_boxes_3d)):
           c1, n1, ax0, ay0, az0, ax1, ay1, az1 = mep_boxes_3d[mi]
           for mj in range(mi + 1, len(mep_boxes_3d)):
             c2, n2, cx0, cy0, cz0, cx1, cy1, cz1 = mep_boxes_3d[mj]
-            if c1 == c2:
+            if c1 == c2 and len(same_clashes) >= 8:
+              continue
+            if c1 != c2 and len(xs_clashes) >= 8:
               continue
             ox = min(ax1, cx1) - max(ax0, cx0)
             oy = min(ay1, cy1) - max(ay0, cy0)
             oz = min(az1, cz1) - max(az0, cz0)
             if ox > clash_tol and oy > clash_tol and oz > clash_tol:
-              xs_clashes.append(f"{n1} ({c1}) vs {n2} ({c2})")
-              if len(xs_clashes) >= 8:
-                break
-          if len(xs_clashes) >= 8:
+              if c1 == c2:
+                same_clashes.append(f"{n1} x {n2} ({c1})")
+              else:
+                xs_clashes.append(f"{n1} ({c1}) vs {n2} ({c2})")
+            if len(xs_clashes) >= 8 and len(same_clashes) >= 8:
+              break
+          if len(xs_clashes) >= 8 and len(same_clashes) >= 8:
             break
         if xs_clashes:
           _add_defect(
               label,
               "IFC_MEP_CROSS_SERVICE_CLASH",
               f"{len(xs_clashes)}+ 3D cross-service MEP-vs-MEP AABB clash(es): {', '.join(xs_clashes[:8])}",
+          )
+        if same_clashes:
+          _add_defect(
+              label,
+              "IFC_MEP_SAME_SERVICE_CLASH",
+              f"{len(same_clashes)}+ 3D same-service MEP-vs-MEP AABB overlap(s) (terminate branches cleanly at spine outer surface instead of penetrating through spine volume): {', '.join(same_clashes[:8])}",
           )
     except ImportError:
       pass
