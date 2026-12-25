@@ -1368,6 +1368,26 @@ def audit_ifc(path, label):
                         break
             except Exception:
                 pass
+            has_units_in_context = True
+            try:
+                projs = model.by_type("IfcProject")
+                if projs and hasattr(projs[0], "UnitsInContext") and getattr(projs[0], "UnitsInContext") is None:
+                    has_units_in_context = False
+            except Exception:
+                pass
+            if not has_units_in_context:
+                if length_prefix == "MILLI":
+                    add_defect(
+                        label,
+                        "IFC_UNITS_UNLINKED",
+                        "IfcSIUnit declares MILLI-metre (mm) LENGTHUNIT, but IfcProject.UnitsInContext is None — ifcopenshell ignores unlinked units and treats mm coordinates as metres (1000x scale explosion); assign IfcUnitAssignment to IfcProject.UnitsInContext.",
+                    )
+                else:
+                    add_warning(
+                        label,
+                        "IFC_UNITS_UNLINKED",
+                        "IfcProject.UnitsInContext is None; attach IfcUnitAssignment to IfcProject.UnitsInContext so unit conversions are explicit.",
+                    )
             try:
                 import ifcopenshell.geom as _ifc_geom
                 GEOM_TYPES = frozenset({
@@ -1463,18 +1483,29 @@ def audit_ifc(path, label):
                 if geom_checked >= 3 and g_has_verts:
                     max_extent = max(g_max[0] - g_min[0], g_max[1] - g_min[1], g_max[2] - g_min[2])
                     info["scene_extent"] = round(max_extent, 3)
-                    if length_prefix == "MILLI" and 0.0 < max_extent < 100.0:
+                    if 0.0 < max_extent < 0.5:
                         add_defect(
                             label,
                             "IFC_UNIT_SCALE_MISMATCH",
-                            f"IFC declares MILLI-metre (mm) LENGTHUNIT, yet total 3D product extent is only {max_extent:.2f} mm ({max_extent / 1000.0:.4f} m) — coordinates appear to be in metres instead of millimetres (1000x unit mismatch); match coordinate magnitudes to IfcSIUnit or set Prefix=None for metres.",
+                            f"Total 3D product extent in SI metres is only {max_extent:.4f} m (<0.5 m) — coordinates appear to be written in metres under a MILLI-metre (mm) IfcUnitAssignment (1000x under-scaled); scale coordinates to match IfcSIUnit or set Prefix=None for metres.",
                         )
-                    elif length_prefix is None and max_extent > 5000.0:
+                    elif max_extent > 5000.0:
                         add_defect(
                             label,
                             "IFC_UNIT_SCALE_MISMATCH",
-                            f"IFC declares metre LENGTHUNIT (Prefix=None), yet total 3D product extent is {max_extent:.1f} m (>5 km) — coordinates appear to be in millimetres instead of metres (1000x unit mismatch); set Prefix='MILLI' or convert coordinates to metres.",
+                            f"Total 3D product extent in SI metres is {max_extent:.1f} m (>5 km) — coordinates appear to be written in millimetres without an active MILLI-metre IfcProject.UnitsInContext (1000x over-scaled); link a MILLI IfcSIUnit to IfcProject.UnitsInContext or convert coordinates to metres.",
                         )
+                    if len(mep_boxes_3d) >= 3 and max_extent >= 5.0:
+                        max_mep_seg_len = max(
+                            max(bx1 - bx0, by1 - by0, bz1 - bz0)
+                            for _mc, _mn, bx0, by0, bz0, bx1, by1, bz1 in mep_boxes_3d
+                        )
+                        if 0.0 < max_mep_seg_len < 0.10:
+                            add_defect(
+                                label,
+                                "IFC_UNIT_SCALE_MISMATCH",
+                                f"All {len(mep_boxes_3d)} MEP segments are <0.10 m long in SI metres (max segment = {max_mep_seg_len:.4f} m inside a {max_extent:.1f} m scene) — MEP extrusion lengths/profiles appear to be written in metres under a MILLI-metre unit context (1000x under-scaled).",
+                            )
                 if geom_failures:
                     add_defect(
                         label,
@@ -1498,7 +1529,7 @@ def audit_ifc(path, label):
                         f"{len(b_overlaps)} world-space IfcBuilding AABB overlap(s): {', '.join(b_overlaps[:8])}",
                     )
                 if mep_boxes_3d and obs_boxes_3d:
-                    clash_tol = 20.0 if length_prefix == "MILLI" else 0.02
+                    clash_tol = 0.02
                     mep_clashes = []
                     for _mc, mn, mx0, my0, mz0, mx1, my1, mz1 in mep_boxes_3d:
                         for on, ox0, oy0, oz0, ox1, oy1, oz1 in obs_boxes_3d:
@@ -1518,7 +1549,7 @@ def audit_ifc(path, label):
                             f"{len(mep_clashes)}+ 3D MEP-vs-structure/rack AABB clash(es): {', '.join(mep_clashes[:8])}",
                         )
                 if len(mep_boxes_3d) >= 2:
-                    clash_tol = 20.0 if length_prefix == "MILLI" else 0.02
+                    clash_tol = 0.02
                     xs_clashes = []
                     same_clashes = []
                     for mi in range(len(mep_boxes_3d)):
@@ -2375,6 +2406,26 @@ def audit_ifc_bytes_locally(data: bytes, label: str) -> dict[str, Any]:
             break
       except Exception:  # pylint: disable=broad-exception-caught
         pass
+      has_units_in_context = True
+      try:
+        projs = model.by_type("IfcProject")
+        if projs and hasattr(projs[0], "UnitsInContext") and getattr(projs[0], "UnitsInContext") is None:
+          has_units_in_context = False
+      except Exception:  # pylint: disable=broad-exception-caught
+        pass
+      if not has_units_in_context:
+        if length_prefix == "MILLI":
+          _add_defect(
+              label,
+              "IFC_UNITS_UNLINKED",
+              "IfcSIUnit declares MILLI-metre (mm) LENGTHUNIT, but IfcProject.UnitsInContext is None — ifcopenshell ignores unlinked units and treats mm coordinates as metres (1000x scale explosion); assign IfcUnitAssignment to IfcProject.UnitsInContext.",
+          )
+        else:
+          _add_warning(
+              label,
+              "IFC_UNITS_UNLINKED",
+              "IfcProject.UnitsInContext is None; attach IfcUnitAssignment to IfcProject.UnitsInContext so unit conversions are explicit.",
+          )
       geom_settings = _ifc_geom.settings()
       try:
         geom_settings.set(geom_settings.USE_WORLD_COORDS, True)
@@ -2464,28 +2515,44 @@ def audit_ifc_bytes_locally(data: bytes, label: str) -> dict[str, Any]:
       if geom_checked >= 3 and g_has_verts:
         max_extent = max(g_max[0] - g_min[0], g_max[1] - g_min[1], g_max[2] - g_min[2])
         details["scene_extent"] = round(max_extent, 3)
-        if length_prefix == "MILLI" and 0.0 < max_extent < 100.0:
+        if 0.0 < max_extent < 0.5:
           _add_defect(
               label,
               "IFC_UNIT_SCALE_MISMATCH",
               (
-                  f"IFC declares MILLI-metre (mm) LENGTHUNIT, yet total 3D product extent is"
-                  f" only {max_extent:.2f} mm ({max_extent / 1000.0:.4f} m) — coordinates"
-                  " appear to be in metres instead of millimetres (1000x unit mismatch);"
-                  " match coordinate magnitudes to IfcSIUnit or set Prefix=None for metres."
+                  f"Total 3D product extent in SI metres is only {max_extent:.4f} m (<0.5 m)"
+                  " — coordinates appear to be written in metres under a MILLI-metre (mm)"
+                  " IfcUnitAssignment (1000x under-scaled); scale coordinates to match"
+                  " IfcSIUnit or set Prefix=None for metres."
               ),
           )
-        elif length_prefix is None and max_extent > 5000.0:
+        elif max_extent > 5000.0:
           _add_defect(
               label,
               "IFC_UNIT_SCALE_MISMATCH",
               (
-                  f"IFC declares metre LENGTHUNIT (Prefix=None), yet total 3D product extent"
-                  f" is {max_extent:.1f} m (>5 km) — coordinates appear to be in millimetres"
-                  " instead of metres (1000x unit mismatch); set Prefix='MILLI' or convert"
-                  " coordinates to metres."
+                  f"Total 3D product extent in SI metres is {max_extent:.1f} m (>5 km)"
+                  " — coordinates appear to be written in millimetres without an active"
+                  " MILLI-metre IfcProject.UnitsInContext (1000x over-scaled); link a MILLI"
+                  " IfcSIUnit to IfcProject.UnitsInContext or convert coordinates to metres."
               ),
           )
+        if len(mep_boxes_3d) >= 3 and max_extent >= 5.0:
+          max_mep_seg_len = max(
+              max(bx1 - bx0, by1 - by0, bz1 - bz0)
+              for _mc, _mn, bx0, by0, bz0, bx1, by1, bz1 in mep_boxes_3d
+          )
+          if 0.0 < max_mep_seg_len < 0.10:
+            _add_defect(
+                label,
+                "IFC_UNIT_SCALE_MISMATCH",
+                (
+                    f"All {len(mep_boxes_3d)} MEP segments are <0.10 m long in SI metres"
+                    f" (max segment = {max_mep_seg_len:.4f} m inside a {max_extent:.1f} m"
+                    " scene) — MEP extrusion lengths/profiles appear to be written in metres"
+                    " under a MILLI-metre unit context (1000x under-scaled)."
+                ),
+            )
       if geom_failures:
         _add_defect(
             label,
@@ -2509,7 +2576,7 @@ def audit_ifc_bytes_locally(data: bytes, label: str) -> dict[str, Any]:
             f"{len(b_overlaps)} world-space IfcBuilding AABB overlap(s): {', '.join(b_overlaps[:8])}",
         )
       if mep_boxes_3d and obs_boxes_3d:
-        clash_tol = 20.0 if length_prefix == "MILLI" else 0.02
+        clash_tol = 0.02
         mep_clashes: list[str] = []
         for _mc, mn, mx0, my0, mz0, mx1, my1, mz1 in mep_boxes_3d:
           for on, ox0, oy0, oz0, ox1, oy1, oz1 in obs_boxes_3d:
@@ -2529,7 +2596,7 @@ def audit_ifc_bytes_locally(data: bytes, label: str) -> dict[str, Any]:
               f"{len(mep_clashes)}+ 3D MEP-vs-structure/rack AABB clash(es): {', '.join(mep_clashes[:8])}",
           )
       if len(mep_boxes_3d) >= 2:
-        clash_tol = 20.0 if length_prefix == "MILLI" else 0.02
+        clash_tol = 0.02
         xs_clashes: list[str] = []
         same_clashes: list[str] = []
         for mi in range(len(mep_boxes_3d)):
