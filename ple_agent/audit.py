@@ -163,12 +163,12 @@ for root in roots:
                 if seen_entries >= max_entries:
                     out["entries"].append("... (truncated at 80 entries)")
 
-# Extract compact template schemas (strict templates prioritized first, bounded to 8).
+# Extract compact template schemas (strict templates prioritized first, bounded to 12).
 _tmpl_candidates.sort(key=lambda t: (t[0], t[1]))
 _openpyxl_mod = None
 _openpyxl_tried = False
 for _prio, tpath, bn_low, ext, is_strict in _tmpl_candidates:
-    if len(out["template_schemas"]) >= 8 and bn_low not in out["template_schemas"]:
+    if len(out["template_schemas"]) >= 12 and bn_low not in out["template_schemas"]:
         continue
     existing = out["template_schemas"].get(bn_low)
     if existing is not None and (existing.get("strict") or not is_strict):
@@ -197,7 +197,7 @@ for _prio, tpath, bn_low, ext, is_strict in _tmpl_candidates:
             if _openpyxl_mod is not None:
                 wb = _openpyxl_mod.load_workbook(tpath, read_only=True, data_only=True)
                 try:
-                    for sname in wb.sheetnames[:6]:
+                    for sname in wb.sheetnames[:24]:
                         ws = wb[sname]
                         it = ws.iter_rows(values_only=True)
                         r0 = next(it, None)
@@ -335,6 +335,8 @@ superseded = payload.get("superseded") or []
 stale_facts = payload.get("stale_facts") or []
 template_schemas = payload.get("template_schemas") or {}
 
+_TMPL_SUFFIX_RE = re.compile(r"(?:[_-]+(?:template|blank|starter|example|sample))+$", re.I)
+
 def _template_contract_for(label):
     if not isinstance(template_schemas, dict) or not template_schemas:
         return None
@@ -343,6 +345,15 @@ def _template_contract_for(label):
     spec = template_schemas.get(bn)
     if isinstance(spec, dict) and spec.get("strict") is True and isinstance(spec.get("sheets"), dict):
         return spec
+    stem, ext = os.path.splitext(bn)
+    norm_stem = _TMPL_SUFFIX_RE.sub("", stem)
+    if norm_stem:
+        for k, cand in template_schemas.items():
+            if not (isinstance(cand, dict) and cand.get("strict") is True and isinstance(cand.get("sheets"), dict)):
+                continue
+            k_stem, k_ext = os.path.splitext(str(k).strip().lower())
+            if k_ext == ext and _TMPL_SUFFIX_RE.sub("", k_stem) == norm_stem:
+                return cand
     return None
 
 MAX_FILE_BYTES = 95 * 1024 * 1024
@@ -367,6 +378,24 @@ STRAY_SCRATCH_RE = re.compile(r"^(?:debug|tmp_|temp_|scratch|test_.*|.*_debug|.*
 SUBSTANTIVE_PDF_RE = re.compile(r"(?:calc|memo|report|validation|review|basis|study)", re.I)
 OPTIONAL_COL_RE = re.compile(
     r"note|remark|comment|exception|waiver|override|resolution|action|owner|status|flag|warning|misc|other|url|link",
+    re.I,
+)
+ITEM_ID_COL_RE = re.compile(
+    r"^(?:item_id|circuit_id|feeder_id|zone_id|corridor_id|scenario_id|element_id|pier_id|wall_id|equipment_id|panel_id|line_id|segment_id|asset_id)$",
+    re.I,
+)
+ITEM_SKIP_SHEET_RE = re.compile(
+    r"(?:exception|waiver|override|finding|issue|note|error|flag|summary|legend|readme|instruction|change|register|rfi|addend|bom|cost|rate|markup)",
+    re.I,
+)
+ITEM_SKIP_VAL_RE = re.compile(r"^(?:total|totals|subtotal|summary|all|site|global|n/?a|none|-+)$", re.I)
+CALC_COL_RE = re.compile(
+    r"(?:cost|usd|rate|total|price|hours|mh|qty|quantity|length|ampacity|voltage|current|load|force|shear|moment|drift|deflection|velocity|flow|head|pressure|margin|dcr|ratio|status|pass|admissible|size|items_bound|applies_to)",
+    re.I,
+)
+VALUE_COL_RE = re.compile(r"^(?:value|limit|req(?:uirement)?_value|threshold|criterion_value)$", re.I)
+POINTER_VALUE_RE = re.compile(
+    r"^(?:see\s+(?:table|fig(?:ure)?|section|clause|drawing|note|spec|sheet)|per\s+(?:table|spec|code|drawing|note|standard)|table\s+\d+(?:[.-]\d+)*|fig(?:ure)?\s+\d+(?:[.-]\d+)*|various|as\s+shown|tbd)$",
     re.I,
 )
 GENERIC_VALUES = frozenset({
@@ -487,6 +516,9 @@ def audit_xlsx(path, label):
         return info
     text_parts = []
     sheet_headers_norm = {}
+    sheet_data_rows = {}
+    item_col_sheets = {}
+    blank_calc_cols = []
     scanned_cells = 0
     max_cells = 200000
     scan_capped = False
@@ -502,7 +534,14 @@ def audit_xlsx(path, label):
             header_map = {}
             col_populated = {}
             nickname_hits = []
+            pointer_hits = []
+            reg_sources = set()
+            reg_src_rows = 0
+            sheet_item_ids = set()
+            id_col_idx = None
+            id_col_key = None
             is_constraint_sheet = bool(CONSTRAINT_REG_RE.search(f"{label} {name}"))
+            skip_item_sheet = bool(ITEM_SKIP_SHEET_RE.search(name))
             data_rows = 0
             for r_idx, (row_f, row_v) in enumerate(
                 itertools.zip_longest(
@@ -536,17 +575,23 @@ def audit_xlsx(path, label):
                             row_has_data = True
                             if c_idx in col_populated:
                                 col_populated[c_idx] += 1
-                            if (
-                                is_constraint_sheet
-                                and len(nickname_hits) < 6
-                                and c_idx in header_map
-                                and SOURCE_DOC_COL_RE.search(header_map[c_idx])
-                                and not OPTIONAL_COL_RE.search(header_map[c_idx])
-                                and isinstance(eff, str)
-                            ):
-                                eff_s = eff.strip()
-                                if eff_s and INFORMAL_DOC_NICKNAME_RE.fullmatch(eff_s):
-                                    nickname_hits.append(f"{coord}='{eff_s}'")
+                            if c_idx in header_map:
+                                hdr_name = header_map[c_idx]
+                                eff_s = eff.strip() if isinstance(eff, str) else str(eff).strip()
+                                if id_col_idx is None and not skip_item_sheet and ITEM_ID_COL_RE.fullmatch(hdr_name.strip()):
+                                    id_col_idx = c_idx
+                                    id_col_key = hdr_name.strip().lower()
+                                if id_col_idx == c_idx and eff_s and not ITEM_SKIP_VAL_RE.fullmatch(eff_s):
+                                    sheet_item_ids.add(eff_s.upper())
+                                if is_constraint_sheet and not OPTIONAL_COL_RE.search(hdr_name):
+                                    if SOURCE_DOC_COL_RE.search(hdr_name) and isinstance(eff, str) and eff_s:
+                                        reg_src_rows += 1
+                                        reg_sources.add(eff_s.lower())
+                                        if len(nickname_hits) < 6 and INFORMAL_DOC_NICKNAME_RE.fullmatch(eff_s):
+                                            nickname_hits.append(f"{coord}='{eff_s}'")
+                                    if VALUE_COL_RE.fullmatch(hdr_name.strip()) and isinstance(eff, str) and eff_s:
+                                        if len(pointer_hits) < 6 and POINTER_VALUE_RE.fullmatch(eff_s):
+                                            pointer_hits.append(f"{coord}='{eff_s}'")
                     formula_text = None
                     if isinstance(vf, str) and vf.startswith("="):
                         formula_text = vf
@@ -595,6 +640,16 @@ def audit_xlsx(path, label):
                                 text_parts.append(str(vf))
                 if r_idx >= 2 and row_has_data:
                     data_rows += 1
+            sheet_data_rows[str(name).strip().lower()] = data_rows
+            if not skip_item_sheet:
+                if id_col_idx is None:
+                    for ci, hval in sorted(header_map.items()):
+                        if ITEM_ID_COL_RE.fullmatch(hval.strip()):
+                            id_col_idx = ci
+                            id_col_key = hval.strip().lower()
+                            break
+                if id_col_key is not None:
+                    item_col_sheets.setdefault(id_col_key, {})[name] = set(sheet_item_ids)
             if (
                 REGISTER_NAME_RE.search(f"{label} {name}")
                 and data_rows >= 5
@@ -607,6 +662,19 @@ def audit_xlsx(path, label):
                     if blank / data_rows >= 0.80:
                         info["blank_register_columns"].append(
                             f"{name}!'{hdr}' ({blank}/{data_rows} data rows blank)"
+                        )
+            elif (
+                not REGISTER_NAME_RE.search(f"{label} {name}")
+                and data_rows >= 5
+                and len(header_map) >= 3
+            ):
+                for c_idx, hdr in header_map.items():
+                    if OPTIONAL_COL_RE.search(hdr) or not CALC_COL_RE.search(hdr):
+                        continue
+                    blank = data_rows - col_populated.get(c_idx, 0)
+                    if blank / data_rows >= 0.90:
+                        blank_calc_cols.append(
+                            f"{name}!'{hdr}' ({blank}/{data_rows} rows blank)"
                         )
             if (
                 is_constraint_sheet
@@ -623,6 +691,18 @@ def audit_xlsx(path, label):
                     label,
                     "REGISTER_NICKNAME_WARNING",
                     f"Register/compliance sheet '{name}' uses informal source/document nickname(s) ({', '.join(nickname_hits[:6])}); replace with verbatim official document numbers/filenames/drawing IDs to protect register precision.",
+                )
+            if is_constraint_sheet and data_rows >= 5 and reg_src_rows >= 5 and len(reg_sources) <= 2:
+                add_warning(
+                    label,
+                    "REGISTER_SINGLE_SOURCE_WARNING",
+                    f"Register/compliance sheet '{name}' cites only {len(reg_sources)} distinct source document(s) across {reg_src_rows} rows; verify all governing drawings, specs, addenda, RFIs, and code clauses across the project package are enumerated.",
+                )
+            if is_constraint_sheet and len(pointer_hits) >= 2:
+                add_warning(
+                    label,
+                    "REGISTER_POINTER_VALUE_WARNING",
+                    f"Register/compliance sheet '{name}' contains pointer/non-numeric value(s) ({', '.join(pointer_hits[:6])}); replace table/drawing pointers with explicit atomic numeric limits and units.",
                 )
             sheet_headers_norm[str(name).strip().lower()] = {
                 h.strip().lower() for h in header_map.values() if h.strip()
@@ -721,8 +801,34 @@ def audit_xlsx(path, label):
             "XLSX_REGISTER_BLANK_COLUMN",
             f"Register/schedule column(s) >=80% blank (check for shifted columns or omitted fields): {info['blank_register_columns'][:6]}",
         )
+    if blank_calc_cols:
+        add_warning(
+            label,
+            "XLSX_BLANK_CALC_COLUMN_WARNING",
+            f"Calculation column(s) >=90% blank (verify formulas/values were populated and recalculated): {blank_calc_cols[:6]}",
+        )
+    for id_col_key, by_sheet in item_col_sheets.items():
+        if len(by_sheet) < 2:
+            continue
+        union_ids = set().union(*by_sheet.values())
+        if len(union_ids) < 3:
+            continue
+        for sname, sids in by_sheet.items():
+            if len(sids) == 0 or (len(sids) == 1 and len(union_ids) >= 4):
+                add_defect(
+                    label,
+                    "XLSX_INCOMPLETE_ITEM_COVERAGE",
+                    f"Sheet '{sname}' covers only {len(sids)}/{len(union_ids)} '{id_col_key}' ID(s) ({sorted(sids)}) vs workbook union ({sorted(union_ids)[:10]}); populate ALL scoped items across every required tab.",
+                )
+            elif len(sids) < 0.5 * len(union_ids):
+                add_warning(
+                    label,
+                    "XLSX_PARTIAL_ITEM_COVERAGE_WARNING",
+                    f"Sheet '{sname}' covers only {len(sids)}/{len(union_ids)} '{id_col_key}' ID(s) ({sorted(sids)[:6]}) vs workbook union ({sorted(union_ids)[:10]}); verify no scoped items were omitted.",
+                )
     contract = _template_contract_for(label)
     if contract is not None:
+        wb_has_any_data = any(v > 0 for v in sheet_data_rows.values())
         for req_sheet, req_hdrs in contract["sheets"].items():
             if req_sheet == "_csv" or not isinstance(req_hdrs, list):
                 continue
@@ -745,6 +851,12 @@ def audit_xlsx(path, label):
                         label,
                         "XLSX_TEMPLATE_SCHEMA_MISMATCH",
                         f"Sheet '{req_sheet}' is missing required template column(s): {missing_hdrs[:8]}",
+                    )
+                if wb_has_any_data and not ITEM_SKIP_SHEET_RE.search(str(req_sheet)) and sheet_data_rows.get(rs_low, 0) == 0:
+                    add_warning(
+                        label,
+                        "XLSX_EMPTY_TEMPLATE_SHEET_WARNING",
+                        f"Required template sheet '{req_sheet}' has 0 populated data rows; verify all required tabs are completed.",
                     )
     joined = " ".join(text_parts)
     extracted_texts[label] = joined[:200000]
@@ -1037,6 +1149,9 @@ def audit_csv(path, label):
                     populated[c_idx] = 0
             data_rows = 0
             nickname_hits = []
+            pointer_hits = []
+            reg_sources = set()
+            reg_src_rows = 0
             is_constraint_csv = bool(CONSTRAINT_REG_RE.search(label))
             for r_idx, row in enumerate(rows[1:], 2):
                 if any(str(cell or "").strip() != "" for cell in row):
@@ -1050,15 +1165,15 @@ def audit_csv(path, label):
                                 TEMPLATE_ANGLE_RE.search(cs) or TEMPLATE_CHOICE_RE.fullmatch(cs)
                             ):
                                 tmpl_hits.append(f"R{r_idx}C{c_idx + 1}={cs[:60]}")
-                            if (
-                                is_constraint_csv
-                                and len(nickname_hits) < 6
-                                and c_idx in headers
-                                and SOURCE_DOC_COL_RE.search(headers[c_idx])
-                                and not OPTIONAL_COL_RE.search(headers[c_idx])
-                                and INFORMAL_DOC_NICKNAME_RE.fullmatch(cs)
-                            ):
-                                nickname_hits.append(f"R{r_idx}C{c_idx + 1}='{cs}'")
+                            if is_constraint_csv and c_idx in headers and not OPTIONAL_COL_RE.search(headers[c_idx]):
+                                hdr_c = headers[c_idx]
+                                if SOURCE_DOC_COL_RE.search(hdr_c):
+                                    reg_src_rows += 1
+                                    reg_sources.add(cs.lower())
+                                    if len(nickname_hits) < 6 and INFORMAL_DOC_NICKNAME_RE.fullmatch(cs):
+                                        nickname_hits.append(f"R{r_idx}C{c_idx + 1}='{cs}'")
+                                if VALUE_COL_RE.fullmatch(hdr_c.strip()) and len(pointer_hits) < 6 and POINTER_VALUE_RE.fullmatch(cs):
+                                    pointer_hits.append(f"R{r_idx}C{c_idx + 1}='{cs}'")
             if tmpl_hits:
                 add_defect(label, "CSV_TEMPLATE_PLACEHOLDER", f"Unfilled template placeholder(s) remain: {tmpl_hits[:8]}")
             if REGISTER_NAME_RE.search(label) and data_rows >= 5 and len(headers) >= 3:
@@ -1090,6 +1205,18 @@ def audit_csv(path, label):
                     label,
                     "REGISTER_NICKNAME_WARNING",
                     f"Register/compliance CSV '{os.path.basename(label)}' uses informal source/document nickname(s) ({', '.join(nickname_hits[:6])}); replace with verbatim official document numbers/filenames/drawing IDs to protect register precision.",
+                )
+            if is_constraint_csv and data_rows >= 5 and reg_src_rows >= 5 and len(reg_sources) <= 2:
+                add_warning(
+                    label,
+                    "REGISTER_SINGLE_SOURCE_WARNING",
+                    f"Register/compliance CSV '{os.path.basename(label)}' cites only {len(reg_sources)} distinct source document(s) across {reg_src_rows} rows; verify all governing drawings, specs, addenda, RFIs, and code clauses across the project package are enumerated.",
+                )
+            if is_constraint_csv and len(pointer_hits) >= 2:
+                add_warning(
+                    label,
+                    "REGISTER_POINTER_VALUE_WARNING",
+                    f"Register/compliance CSV '{os.path.basename(label)}' contains pointer/non-numeric value(s) ({', '.join(pointer_hits[:6])}); replace table/drawing pointers with explicit atomic numeric limits and units.",
                 )
             contract = _template_contract_for(label)
             if contract is not None and isinstance(contract["sheets"].get("_csv"), list):

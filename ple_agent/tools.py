@@ -594,13 +594,14 @@ class ToolExecutor:
           else {}
       )
       tmpl_lines: list[str] = []
-      for bn, spec in list(self.state.template_schemas.items())[:6]:
+      for bn, spec in list(self.state.template_schemas.items())[:10]:
         sheets = spec.get("sheets") or {}
         kind = "STRICT" if spec.get("strict") else "REF"
         parts = []
-        for sname, hdrs in list(sheets.items())[:3]:
+        hdr_cap_default = 6 if len(sheets) > 6 else 10
+        for sname, hdrs in list(sheets.items())[:16]:
           if isinstance(hdrs, list) and hdrs:
-            cap = 16 if sname == "_json_keys" else 10
+            cap = 16 if sname == "_json_keys" else hdr_cap_default
             parts.append(f"{sname}: [{', '.join(str(h) for h in hdrs[:cap])}]")
         if parts:
           tmpl_lines.append(f"  - {bn} ({kind}) -> {'; '.join(parts)}")
@@ -646,7 +647,7 @@ class ToolExecutor:
           f"\n- Initial files under {self.session.workdir}"
           f" (and /filesystem if present):\n{entries_str}"
       )
-      self.state.preflight_summary = summary[:6500]
+      self.state.preflight_summary = summary[:7000]
       return self.state.preflight_summary
     except Exception as exc:  # pylint: disable=broad-exception-caught
       await self.session.log(f"preflight skipped: {exc}")
