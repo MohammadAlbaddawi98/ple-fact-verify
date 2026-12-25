@@ -548,6 +548,24 @@ class WorkflowRunner:
             "## Executed State-Mutating MCP Actions (verify via read-only tools;"
             f" do not duplicate)\n{self.state.actions.render_compact()}"
         )
+      if self.state.connected_mcp_servers:
+        queried = [
+            s
+            for s in self.state.connected_mcp_servers
+            if s in self.state.queried_mcp_servers
+        ]
+        unqueried = self.state.unqueried_mcp_servers()
+        cov_lines = [f"- Queried by solver: {', '.join(queried) or '(none)'}"]
+        if unqueried:
+          cov_lines.append(
+              "- UNQUERIED BY SOLVER (inspect read-only before PASS to confirm"
+              " no missed correspondence, rulings, or acceptance records):"
+              f" {', '.join(unqueried)}"
+          )
+        review_prompt_parts.append(
+            "## Connected MCP Server Coverage (Solver Phase)\n"
+            + "\n".join(cov_lines)
+        )
       # Truly blind verification: withhold solver prose whenever deliverable files
       # exist on disk so the verifier cannot anchor on the solver's narrative.
       if not candidate_paths:

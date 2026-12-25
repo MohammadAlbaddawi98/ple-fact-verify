@@ -369,6 +369,8 @@ class ToolExecutor:
       except (taskbridge.TaskError, RuntimeError, ValueError) as exc:
         await self.session.log(f"MCP server {server.name} unavailable: {exc}")
         continue
+      if server.name not in self.state.connected_mcp_servers:
+        self.state.connected_mcp_servers.append(server.name)
       for t in server.tools:
         raw_name = re.sub(r"[^A-Za-z0-9_-]", "_", f"{server.name}__{t['name']}")
         self.mcp_map[unique_tool_name(raw_name, self.mcp_map)] = (server, t)
@@ -1201,6 +1203,7 @@ class ToolExecutor:
       )
     out = await server.call(t["name"], args)
     if not out.startswith("error:"):
+      self.state.queried_mcp_servers.add(server.name)
       self.state.actions.record_success(name, args, out, annotations)
     return out
 

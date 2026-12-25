@@ -346,6 +346,8 @@ TEMPLATE_CHOICE_RE = re.compile(
 )
 REGISTER_NAME_RE = re.compile(r"register|schedule|matrix|compliance|findings|constraint", re.I)
 CONSTRAINT_REG_RE = re.compile(r"constraint|compliance|register|findings", re.I)
+STRAY_SCRATCH_RE = re.compile(r"^(?:debug|tmp_|temp_|scratch|test_.*|.*_debug|.*_scratch|.*\.bak$|.*\.tmp$)", re.I)
+SUBSTANTIVE_PDF_RE = re.compile(r"(?:calc|memo|report|validation|review|basis|study)", re.I)
 OPTIONAL_COL_RE = re.compile(
     r"note|remark|comment|exception|waiver|override|resolution|action|owner|status|flag|warning|misc|other|url|link",
     re.I,
@@ -776,6 +778,12 @@ def audit_pdf(path, label):
         add_warning(label, "PDF_UNEXTRACTED", "Could not verify PDF text/pages (no pypdf/fitz/pdftotext installed)")
     elif info["pages"] > 0 and info["chars"] == 0:
         add_warning(label, "PDF_NO_TEXT", f"PDF has {info['pages']} page(s) but 0 extracted text characters")
+    elif parsed and info["pages"] > 0 and 0 < info["chars"] < 250 and SUBSTANTIVE_PDF_RE.search(os.path.basename(str(label).rsplit("::", 1)[-1])):
+        add_warning(
+            label,
+            "STUB_PDF_WARNING",
+            f"Substantive PDF has only {info['chars']} extracted text characters across {info['pages']} page(s); verify complete derivations, load inputs, and check summaries are included rather than a terse stub.",
+        )
     extracted_texts[label] = text[:200000]
     check_placeholders(label, text)
     return info
@@ -1731,6 +1739,12 @@ def audit_zip(path, label):
                     if zi.is_dir():
                         continue
                     info["members"].append({"name": zi.filename, "size": zi.file_size})
+                    if STRAY_SCRATCH_RE.match(os.path.basename(zi.filename)):
+                        add_warning(
+                            f"{label}::{zi.filename}",
+                            "STRAY_SCRATCH_FILE_WARNING",
+                            "Deliverable package/directory contains a likely scratch/debug/temp file; keep scratch files strictly under /tmp so only clean requested deliverables are graded.",
+                        )
                     if zi.file_size == 0:
                         add_defect(f"{label}::{zi.filename}", "EMPTY_FILE", "Zero-byte member inside ZIP")
                         continue
@@ -1849,6 +1863,12 @@ for p in paths:
         if not children:
             add_defect(p, "EMPTY_DIR", "Deliverable directory contains 0 files")
         for c in children[:50]:
+            if STRAY_SCRATCH_RE.match(os.path.basename(c)):
+                add_warning(
+                    c,
+                    "STRAY_SCRATCH_FILE_WARNING",
+                    "Deliverable package/directory contains a likely scratch/debug/temp file; keep scratch files strictly under /tmp so only clean requested deliverables are graded.",
+                )
             st = os.stat(c)
             if st.st_size == 0:
                 add_defect(c, "EMPTY_FILE", "File is 0 bytes")

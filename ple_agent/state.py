@@ -565,6 +565,11 @@ class WorkspaceState:
     self.active_experts: list[str] = []
     self.project_root: str = ""
     self.verifier_hard_defects: list[dict[str, Any]] = []
+    self.connected_mcp_servers: list[str] = []
+    self.queried_mcp_servers: set[str] = set()
+
+  def unqueried_mcp_servers(self) -> list[str]:
+    return [s for s in self.connected_mcp_servers if s not in self.queried_mcp_servers]
 
   def reset_verifier_defects(self) -> None:
     self.verifier_hard_defects = []
@@ -669,4 +674,12 @@ class WorkspaceState:
         "### Executed State-Mutating MCP Actions (DO NOT DUPLICATE)\n"
         + self.actions.render_compact(),
     ])
+    if self.connected_mcp_servers:
+      queried = [s for s in self.connected_mcp_servers if s in self.queried_mcp_servers]
+      unqueried = self.unqueried_mcp_servers()
+      sections.append(
+          "### MCP Server Coverage\n"
+          f"- Queried: {', '.join(queried) or '(none)'}\n"
+          f"- Unqueried: {', '.join(unqueried) or '(none)'}"
+      )
     return "\n\n".join(sections)
