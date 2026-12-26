@@ -1544,6 +1544,34 @@ def _segment_to_aabb_dist_2d(x1, y1, x2, y2, bx0, by0, bx1, by1):
         best = min(best, _point_to_seg_dist_2d(cx, cy, x1, y1, x2, y2))
     return best
 
+def _seg_intersects_aabb_shrunk_2d(x1, y1, x2, y2, bx0, by0, bx1, by1, inset=1.0):
+    if bx0 > bx1:
+        bx0, bx1 = bx1, bx0
+    if by0 > by1:
+        by0, by1 = by1, by0
+    if (bx1 - bx0) <= 2.0 * inset or (by1 - by0) <= 2.0 * inset:
+        return False
+    sx0, sy0, sx1, sy1 = bx0 + inset, by0 + inset, bx1 - inset, by1 - inset
+    dx, dy = x2 - x1, y2 - y1
+    t0, t1 = 0.0, 1.0
+    for p, q in ((-dx, x1 - sx0), (dx, sx1 - x1), (-dy, y1 - sy0), (dy, sy1 - y1)):
+        if abs(p) < 1e-12:
+            if q < 0.0:
+                return False
+        else:
+            r = q / p
+            if p < 0.0:
+                if r > t1:
+                    return False
+                if r > t0:
+                    t0 = r
+            else:
+                if r < t0:
+                    return False
+                if r < t1:
+                    t1 = r
+    return t0 < t1 - 1e-6
+
 def _check_ifc_network_building_clearances(parsed_prop, building_boxes, label, defect_cb, depth=0, warn_cb=None):
     if depth > 3 or not building_boxes:
         return
@@ -1552,7 +1580,8 @@ def _check_ifc_network_building_clearances(parsed_prop, building_boxes, label, d
         seen_pairs = set()
         rc_warnings = []
         seen_rc = {}
-        for key in ("networks", "corridors", "roads"):
+        seen_util = {}
+        for key in ("networks", "corridors", "roads", "utilities"):
             items = parsed_prop.get(key)
             if not isinstance(items, list):
                 continue
@@ -1560,9 +1589,9 @@ def _check_ifc_network_building_clearances(parsed_prop, building_boxes, label, d
                 if not isinstance(item, dict):
                     continue
                 ntype = str(item.get("type") or item.get("kind") or item.get("category") or ("road" if key == "roads" else "")).lower()
-                if not any(tok in ntype for tok in ("road", "access", "corridor", "drive", "lane", "street", "fire_lane")):
-                    continue
-                if any(tok in ntype for tok in ("power", "mv", "lv", "elec", "pipe", "water", "chw", "sewer", "fiber", "telecom", "cable")):
+                is_util = any(tok in ntype for tok in ("power", "mv", "lv", "elec", "pipe", "water", "chw", "sewer", "fiber", "telecom", "cable"))
+                is_road = (not is_util) and any(tok in ntype for tok in ("road", "access", "corridor", "drive", "lane", "street", "fire_lane"))
+                if not is_road and not is_util:
                     continue
                 geom = item.get("geom") or item.get("points") or item.get("path")
                 if not isinstance(geom, list) or len(geom) < 2:
@@ -1589,6 +1618,14 @@ def _check_ifc_network_building_clearances(parsed_prop, building_boxes, label, d
                     x2, y2 = pts[i + 1]
                     for bname, bx0, by0, bx1, by1 in building_boxes:
                         pair = (nid, bname)
+                        if is_util:
+                            if warn_cb is not None and _seg_intersects_aabb_shrunk_2d(x1, y1, x2, y2, bx0, by0, bx1, by1, inset=1.0):
+                                ep1_in = (bx0 - 0.5 <= x1 <= bx1 + 0.5 and by0 - 0.5 <= y1 <= by1 + 0.5)
+                                ep2_in = (bx0 - 0.5 <= x2 <= bx1 + 0.5 and by0 - 0.5 <= y2 <= by1 + 0.5)
+                                pass_through = not (ep1_in or ep2_in)
+                                if pass_through or pair not in seen_util:
+                                    seen_util[pair] = bool(seen_util.get(pair) or pass_through)
+                            continue
                         if pair in seen_pairs:
                             continue
                         if _butt_strip_intersects_aabb_2d(x1, y1, x2, y2, half_w, bx0, by0, bx1, by1):
@@ -1616,6 +1653,16 @@ def _check_ifc_network_building_clearances(parsed_prop, building_boxes, label, d
                     "IFC_CORRIDOR_ROUND_CAP_OVERLAP",
                     f"{len(rc_warnings)} corridor/road centerline(s) lie within width/2 of building footprint(s) (round-capped buffer overlap): {', '.join(rc_warnings[:8])}. Pull centerline back >= width/2 clear of every building wall.",
                 )
+        if warn_cb is not None and seen_util:
+            util_msgs = [
+                f"{nid} passes through {bname}" if pt_flag else f"{nid} penetrates >1m into {bname}"
+                for (nid, bname), pt_flag in sorted(seen_util.items(), key=lambda kv: (0 if kv[1] else 1, kv[0]))
+            ]
+            warn_cb(
+                label,
+                "IFC_UTILITY_CROSSES_BUILDING_WARNING",
+                f"{len(util_msgs)} utility line/building footprint crossing(s): {', '.join(util_msgs[:8])}. Route utilities clear of building pads and terminate connections at exterior walls.",
+            )
         for v in list(parsed_prop.values())[:50]:
             if isinstance(v, (dict, list)):
                 _check_ifc_network_building_clearances(v, building_boxes, label, defect_cb, depth + 1, warn_cb=warn_cb)
@@ -3120,6 +3167,46 @@ def _segment_to_aabb_dist_2d(
   return best
 
 
+def _seg_intersects_aabb_shrunk_2d(
+    x1: float,
+    y1: float,
+    x2: float,
+    y2: float,
+    bx0: float,
+    by0: float,
+    bx1: float,
+    by1: float,
+    inset: float = 1.0,
+) -> bool:
+  """Liang-Barsky 2D segment-vs-inset-AABB check for utility-crossing detection."""
+  if bx0 > bx1:
+    bx0, bx1 = bx1, bx0
+  if by0 > by1:
+    by0, by1 = by1, by0
+  if (bx1 - bx0) <= 2.0 * inset or (by1 - by0) <= 2.0 * inset:
+    return False
+  sx0, sy0, sx1, sy1 = bx0 + inset, by0 + inset, bx1 - inset, by1 - inset
+  dx, dy = x2 - x1, y2 - y1
+  t0, t1 = 0.0, 1.0
+  for p, q in ((-dx, x1 - sx0), (dx, sx1 - x1), (-dy, y1 - sy0), (dy, sy1 - y1)):
+    if abs(p) < 1e-12:
+      if q < 0.0:
+        return False
+    else:
+      r = q / p
+      if p < 0.0:
+        if r > t1:
+          return False
+        if r > t0:
+          t0 = r
+      else:
+        if r < t0:
+          return False
+        if r < t1:
+          t1 = r
+  return t0 < t1 - 1e-6
+
+
 def _check_ifc_network_building_clearances(
     parsed_prop: Any,
     building_boxes: list[tuple[str, float, float, float, float]],
@@ -3128,7 +3215,7 @@ def _check_ifc_network_building_clearances(
     depth: int = 0,
     warn_cb: Any = None,
 ) -> None:
-  """Flags embedded 2D road/access corridors that intersect or clip IfcBuilding footprints."""
+  """Flags embedded 2D road/access corridors and utility lines crossing IfcBuilding footprints."""
   import math  # pylint: disable=import-outside-toplevel
 
   if depth > 3 or not building_boxes:
@@ -3137,7 +3224,8 @@ def _check_ifc_network_building_clearances(
     violations: list[str] = []
     seen_pairs: set[tuple[str, str]] = set()
     seen_rc: dict[tuple[str, str], float] = {}
-    for key in ("networks", "corridors", "roads"):
+    seen_util: dict[tuple[str, str], bool] = {}
+    for key in ("networks", "corridors", "roads", "utilities"):
       items = parsed_prop.get(key)
       if not isinstance(items, list):
         continue
@@ -3150,18 +3238,18 @@ def _check_ifc_network_building_clearances(
             or item.get("category")
             or ("road" if key == "roads" else "")
         ).lower()
-        if not any(
-            tok in ntype
-            for tok in ("road", "access", "corridor", "drive", "lane", "street", "fire_lane")
-        ):
-          continue
-        if any(
+        is_util = any(
             tok in ntype
             for tok in (
                 "power", "mv", "lv", "elec", "pipe", "water",
                 "chw", "sewer", "fiber", "telecom", "cable",
             )
-        ):
+        )
+        is_road = (not is_util) and any(
+            tok in ntype
+            for tok in ("road", "access", "corridor", "drive", "lane", "street", "fire_lane")
+        )
+        if not is_road and not is_util:
           continue
         geom = item.get("geom") or item.get("points") or item.get("path")
         if not isinstance(geom, list) or len(geom) < 2:
@@ -3189,6 +3277,16 @@ def _check_ifc_network_building_clearances(
           x2, y2 = pts[i + 1]
           for bname, bx0, by0, bx1, by1 in building_boxes:
             pair = (nid, bname)
+            if is_util:
+              if warn_cb is not None and _seg_intersects_aabb_shrunk_2d(
+                  x1, y1, x2, y2, bx0, by0, bx1, by1, inset=1.0
+              ):
+                ep1_in = bx0 - 0.5 <= x1 <= bx1 + 0.5 and by0 - 0.5 <= y1 <= by1 + 0.5
+                ep2_in = bx0 - 0.5 <= x2 <= bx1 + 0.5 and by0 - 0.5 <= y2 <= by1 + 0.5
+                pass_through = not (ep1_in or ep2_in)
+                if pass_through or pair not in seen_util:
+                  seen_util[pair] = bool(seen_util.get(pair) or pass_through)
+              continue
             if pair in seen_pairs:
               continue
             if _butt_strip_intersects_aabb_2d(x1, y1, x2, y2, half_w, bx0, by0, bx1, by1):
@@ -3222,6 +3320,22 @@ def _check_ifc_network_building_clearances(
                 " Pull centerline back >= width/2 clear of every building wall."
             ),
         )
+    if warn_cb is not None and seen_util:
+      util_msgs = [
+          f"{nid} passes through {bname}" if pt_flag else f"{nid} penetrates >1m into {bname}"
+          for (nid, bname), pt_flag in sorted(
+              seen_util.items(), key=lambda kv: (0 if kv[1] else 1, kv[0])
+          )
+      ]
+      warn_cb(
+          label,
+          "IFC_UTILITY_CROSSES_BUILDING_WARNING",
+          (
+              f"{len(util_msgs)} utility line/building footprint crossing(s):"
+              f" {', '.join(util_msgs[:8])}. Route utilities clear of building pads"
+              " and terminate connections at exterior walls."
+          ),
+      )
     for v in list(parsed_prop.values())[:50]:
       if isinstance(v, (dict, list)):
         _check_ifc_network_building_clearances(
@@ -3911,6 +4025,7 @@ ACTIONABLE_WARNING_CODES: frozenset[str] = frozenset({
     "UNRESOLVED_COMPETING_READING",
     "STRAY_SCRATCH_FILE_WARNING",
     "DXF_TITLE_BLOCK_SHEET_WARNING",
+    "IFC_UTILITY_CROSSES_BUILDING_WARNING",
 })
 
 

@@ -341,7 +341,19 @@ EXPERT_CHECK_TOOL = tool_spec(
     },
     params={
         "type": "object",
-        "description": "Parameters for the selected check_type.",
+        "description": (
+            "Parameters for check_type (unrecognized/empty keys return exact expected_params). "
+            "Core keys: units_convert(value,from_unit,to_unit); "
+            "mechanical_hydronics(heat_load_kw,dt_c,pipe_id_m|mm|in); "
+            "electrical_feeder(voltage_v,load_kw|load_kva|current_a,...); "
+            "structural_equilibrium(forces_kn|moments_kn_m|diaphragm_shear_kn+diaphragm_length_m|demand+capacity); "
+            "civil_datum_geotech(datum_offset_m+local_elevations_m+reported_datum_elevations_m|footing_invert_m+groundwater_elev_m|q_applied_kpa+q_ult_kpa); "
+            "cad_clearance_continuity(segments:[{id|name,p0|start,p1|end,radius_m}],obstacles:[{id|name,min,max|bbox}]); "
+            "cost_lcc_reconcile(items|alternatives|capex+discount_rate+study_years); "
+            "hvac_fire_cfd(hrr_kw+cell_size_m|flush_velocity_m_s+pipe_id_m|npsh_a_m+npsh_r_m|wind_from_deg_cw_north); "
+            "hydraulics_shoring(weir_coeff+crest_length_m+head_m|manning_n+...|phi_deg+...|resource_intervals+resource_cap); "
+            "load_combinations(method,D,L,Lr,S,R,W,E)."
+        ),
     },
 )
 

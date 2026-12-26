@@ -1086,9 +1086,10 @@ def _exact_segment_aabb_distance(
 
 
 def _vec3(raw: Any, name: str) -> tuple[float, float, float]:
-  if not isinstance(raw, (list, tuple)) or len(raw) != 3:
-    raise ValueError(f"'{name}' must be a 3-element coordinate list [x, y, z]")
-  return (_to_float(raw[0], name), _to_float(raw[1], name), _to_float(raw[2], name))
+  if not isinstance(raw, (list, tuple)) or len(raw) not in (2, 3):
+    raise ValueError(f"'{name}' must be a 2- or 3-element coordinate list [x, y(, z)]")
+  z = _to_float(raw[2], name) if len(raw) == 3 else 0.0
+  return (_to_float(raw[0], name), _to_float(raw[1], name), z)
 
 
 def _check_cad_clearance_continuity(params: dict[str, Any]) -> dict[str, Any]:
@@ -1109,9 +1110,11 @@ def _check_cad_clearance_continuity(params: dict[str, Any]) -> dict[str, Any]:
 
   segs: list[tuple[str, tuple[float, float, float], tuple[float, float, float], float]] = []
   for idx, s in enumerate(raw_segs):
-    sid = str(s.get("id") or f"seg_{idx}")
-    p0 = _apply_shift(_vec3(s.get("p0"), f"{sid}.p0"))
-    p1 = _apply_shift(_vec3(s.get("p1"), f"{sid}.p1"))
+    sid = str(s.get("id") or s.get("name") or f"seg_{idx}")
+    raw_p0 = s.get("p0") if s.get("p0") is not None else s.get("start")
+    raw_p1 = s.get("p1") if s.get("p1") is not None else s.get("end")
+    p0 = _apply_shift(_vec3(raw_p0, f"{sid}.p0"))
+    p1 = _apply_shift(_vec3(raw_p1, f"{sid}.p1"))
     radius = _to_float(s.get("radius_m", 0.0), f"{sid}.radius_m")
     if radius < 0:
       raise ValueError(f"{sid}.radius_m must be >= 0")
@@ -1119,9 +1122,16 @@ def _check_cad_clearance_continuity(params: dict[str, Any]) -> dict[str, Any]:
 
   obstacles: list[tuple[str, tuple[float, float, float], tuple[float, float, float]]] = []
   for idx, o in enumerate(raw_obs):
-    oid = str(o.get("id") or f"obs_{idx}")
-    bmin = _apply_shift(_vec3(o.get("min"), f"{oid}.min"))
-    bmax = _apply_shift(_vec3(o.get("max"), f"{oid}.max"))
+    oid = str(o.get("id") or o.get("name") or f"obs_{idx}")
+    raw_bbox = o.get("bbox")
+    if raw_bbox is not None and o.get("min") is None and o.get("max") is None:
+      if not isinstance(raw_bbox, (list, tuple)) or len(raw_bbox) != 2:
+        raise ValueError(f"{oid}.bbox must be a 2-element list [min_pt, max_pt]")
+      bmin = _apply_shift(_vec3(raw_bbox[0], f"{oid}.bbox[0]"))
+      bmax = _apply_shift(_vec3(raw_bbox[1], f"{oid}.bbox[1]"))
+    else:
+      bmin = _apply_shift(_vec3(o.get("min"), f"{oid}.min"))
+      bmax = _apply_shift(_vec3(o.get("max"), f"{oid}.max"))
     if any(bmin[a] > bmax[a] for a in range(3)):
       raise ValueError(f"{oid} min must be <= max on every axis")
     obstacles.append((oid, bmin, bmax))
@@ -1792,21 +1802,90 @@ _HANDLERS = {
 
 VALID_CHECK_TYPES = tuple(_HANDLERS)
 
+CHECK_PARAM_HINTS: dict[str, str] = {
+    "units_convert": "value, from_unit, to_unit",
+    "mechanical_hydronics": (
+        "heat_load_kw (or heat_load+heat_load_unit), dt_c (or dt_f), "
+        "pipe_id_m|pipe_id_mm|pipe_id_in, [max_velocity_m_s, reported_mass_flow_kg_s, reported_velocity_m_s]"
+    ),
+    "electrical_feeder": (
+        "voltage_v, load_kw|load_kva|current_a, [phases, power_factor, continuous_factor, parallel_sets, "
+        "base_ampacity_a, temp_derate, bundling_derate, length_m|length_ft, r_ohm_per_km|r_ohm_per_kft, "
+        "x_ohm_per_km|x_ohm_per_kft, max_vd_pct, upstream_vd_pct, separately_derived, max_cumulative_vd_pct, "
+        "branch_loads_kw, reported_total_kw, phase_currents_a, transformer_kva, transformer_z_pct, "
+        "breaker_aic_ka, bus_rating_a, main_breaker_a, pv_inverter_a, pv_breaker_a]"
+    ),
+    "structural_equilibrium": (
+        "forces_kn ([[fx,fy(,fz)],...]) | moments_kn_m | diaphragm_shear_kn+diaphragm_length_m | "
+        "demand+capacity | diaphragm_span_m+diaphragm_width_m(+uniform_load_kn_m) | span_mm+deflection_mm+max_deflection_ratio"
+    ),
+    "civil_datum_geotech": (
+        "datum_offset_m+local_elevations_m+reported_datum_elevations_m | footing_invert_m+groundwater_elev_m | "
+        "q_applied_kpa+q_ult_kpa | settlement_mm+max_settlement_mm | compaction_pct+min_compaction_pct"
+    ),
+    "cad_clearance_continuity": (
+        "segments:[{id|name, p0|start:[x,y(,z)], p1|end:[x,y(,z)], radius_m}], "
+        "obstacles:[{id|name, min:[x,y(,z)], max:[x,y(,z)] | bbox:[min,max]}], "
+        "[min_clearance_m, continuity_tol_m, origin_shift]"
+    ),
+    "cost_lcc_reconcile": (
+        "items:[{id, qty, unit_cost, reported_ext}] (+reported_subtotal, tax_pct, markup_pct, contingency_pct, reported_grand_total) | "
+        "alternatives:[{name, capex, annual_om, discount_rate, study_years, annual_energy_kwh, energy_rate_usd_kwh, salvage_value, reported_lcc}] | "
+        "capex+discount_rate+study_years"
+    ),
+    "hvac_fire_cfd": (
+        "hrr_kw+cell_size_m (+velocity_m_s, dt_s, min_ratio, max_ratio) | flush_velocity_m_s+pipe_id_m | "
+        "(vol_flow_m3_s|gpm)+(head_m|head_ft)+efficiency | npsh_a_m+npsh_r_m | "
+        "wind_from_deg_cw_north (+wind_speed_m_s, reported_flow_vec:[vx,vy])"
+    ),
+    "hydraulics_shoring": (
+        "weir_coeff+crest_length_m+head_m | dam_top_elev_m+wse_elev_m | "
+        "manning_n+area_m2+wetted_perimeter_m+slope | "
+        "phi_deg+wall_height_m+gamma_kn_m3 (+water_height_m, gamma_sat_kn_m3, surcharge_kpa) | "
+        "resource_intervals:[{id,start,end,demand}]+resource_cap"
+    ),
+    "load_combinations": (
+        "method:'LRFD'|'ASD', D, L, Lr, S, R, W, E, [include_reversals, reported_controlling, capacity, max_dcr]"
+    ),
+}
+
 
 def run_engineering_check(check_type: str, params: dict[str, Any] | None) -> dict[str, Any]:
   """Runs a deterministic discipline verification check with zero LLM cost."""
   key = (check_type or "").strip().lower()
   handler = _HANDLERS.get(key)
   if handler is None:
-    return _result(
+    res = _result(
         key or "(unknown)",
         violations=[
             f"UNKNOWN_CHECK_TYPE:expected one of {', '.join(VALID_CHECK_TYPES)}"
         ],
     )
+    res["valid_check_types"] = list(VALID_CHECK_TYPES)
+    return res
+  hint = CHECK_PARAM_HINTS.get(key, "")
   if not isinstance(params, dict):
-    return _result(key, violations=["INVALID_PARAMS:params must be a JSON object"])
+    res = _result(key, violations=["INVALID_PARAMS:params must be a JSON object"])
+    res["expected_params"] = hint
+    return res
   try:
-    return handler(params)
+    out = handler(params)
   except (KeyError, TypeError, ValueError, ZeroDivisionError) as exc:
-    return _result(key, violations=[f"INVALID_PARAMS:{exc}"])
+    res = _result(key, violations=[f"INVALID_PARAMS:{exc}"])
+    res["expected_params"] = hint
+    return res
+  if (
+      out.get("ok") is True
+      and not out.get("metrics")
+      and not out.get("hard_gate_violations")
+      and not out.get("warnings")
+  ):
+    res = _result(
+        key,
+        violations=[
+            "NO_RECOGNIZED_PARAMS:none of the supplied keys matched this check_type"
+        ],
+    )
+    res["expected_params"] = hint
+    return res
+  return out
