@@ -11,6 +11,7 @@ google-research/ple `sample_submissions/custom-openai/serve.py` (Apache-2.0).
 from __future__ import annotations
 
 import asyncio
+import importlib
 import json
 import re
 import types
@@ -97,17 +98,24 @@ class StreamCut(openai.OpenAIError):
   """Raised when an SSE stream terminates before reporting a finish reason."""
 
 
-try:
-  import httpx
+def _build_stream_retry_errors() -> tuple[type[BaseException], ...]:
+  errs: list[type[BaseException]] = [openai.APIError, StreamCut, OSError]
+  for mod_name in ("httpx", "httpx2"):
+    try:
+      mod = importlib.import_module(mod_name)
+    except ImportError:
+      continue
+    http_err = getattr(mod, "HTTPError", None)
+    if (
+        isinstance(http_err, type)
+        and issubclass(http_err, BaseException)
+        and http_err not in errs
+    ):
+      errs.append(http_err)
+  return tuple(errs)
 
-  _STREAM_RETRY_ERRORS: tuple[type[BaseException], ...] = (
-      openai.APIError,
-      StreamCut,
-      httpx.HTTPError,
-      OSError,
-  )
-except ImportError:
-  _STREAM_RETRY_ERRORS = (openai.APIError, StreamCut, OSError)
+
+_STREAM_RETRY_ERRORS: tuple[type[BaseException], ...] = _build_stream_retry_errors()
 
 
 def clip_text(text: str, limit: int) -> str:
