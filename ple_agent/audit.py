@@ -402,6 +402,19 @@ INFORMAL_DOC_NICKNAME_RE = re.compile(
 )
 STRAY_SCRATCH_RE = re.compile(r"^(?:debug|tmp_|temp_|scratch|test_.*|.*_debug|.*_scratch|.*\.bak$|.*\.tmp$)", re.I)
 SUBSTANTIVE_PDF_RE = re.compile(r"(?:calc|memo|report|validation|review|basis|study)", re.I)
+SUBSTANTIVE_MD_RE = re.compile(
+    r"(?:design[_-]?basis|basis[_-]?of[_-]?design|method[_-]?note|review[_-]?memo|validation[_-]?memo|disposition|feasibility|engineering[_-]?report|calc(?:ulation)?s?[_-]?(?:memo|report|summary))",
+    re.I,
+)
+BASIS_DOC_RE = re.compile(
+    r"(?:design[_-]?basis|basis[_-]?of[_-]?design|method[_-]?note)",
+    re.I,
+)
+SCOPE_COL_RE = re.compile(
+    r"^(?:items?[_ ]?bound|applies?[_ ]?to|bound[_ ]?items?|scope[_ ]?ids?)$",
+    re.I,
+)
+GENERIC_SCOPE_WORD_RE = re.compile(r"^[a-z]{2,18}$")
 OPTIONAL_COL_RE = re.compile(
     r"note|remark|comment|exception|waiver|override|resolution|action|owner|status|flag|warning|misc|other|url|link",
     re.I,
@@ -563,6 +576,7 @@ def audit_xlsx(path, label):
             pointer_hits = []
             reg_sources = set()
             reg_src_rows = 0
+            scope_vals_by_col = {}
             sheet_item_ids = set()
             id_col_idx = None
             id_col_key = None
@@ -619,6 +633,8 @@ def audit_xlsx(path, label):
                                     if VALUE_COL_RE.fullmatch(hdr_name.strip()) and isinstance(eff, str) and eff_s:
                                         if len(pointer_hits) < 6 and POINTER_VALUE_RE.fullmatch(eff_s):
                                             pointer_hits.append(f"{coord}='{eff_s}'")
+                                    if SCOPE_COL_RE.fullmatch(hdr_name.strip()) and isinstance(eff, str) and eff_s:
+                                        scope_vals_by_col.setdefault(hdr_name.strip(), []).append(eff_s)
                     formula_text = None
                     if isinstance(vf, str) and vf.startswith("="):
                         formula_text = vf
@@ -731,6 +747,17 @@ def audit_xlsx(path, label):
                     "REGISTER_POINTER_VALUE_WARNING",
                     f"Register/compliance sheet '{name}' contains pointer/non-numeric value(s) ({', '.join(pointer_hits[:6])}); replace table/drawing pointers with explicit atomic numeric limits and units.",
                 )
+            if is_constraint_sheet and scope_vals_by_col:
+                for _shdr, _svals in scope_vals_by_col.items():
+                    if len(_svals) >= 5:
+                        _gen_vals = [_v for _v in _svals if GENERIC_SCOPE_WORD_RE.fullmatch(_v)]
+                        _has_struct = any(re.search(r"\d|[A-Z]{2,}|[-_]", _v) for _v in _svals)
+                        if not _has_struct and len(_gen_vals) >= 0.80 * len(_svals):
+                            add_warning(
+                                label,
+                                "REGISTER_GENERIC_SCOPE_WARNING",
+                                f"Register/compliance column '{_shdr}' uses generic labels ({', '.join(sorted(set(_gen_vals))[:6])}) on {len(_gen_vals)}/{len(_svals)} rows with no structured item/zone/circuit/scenario IDs; if sibling deliverables enumerate specific IDs, bind each row to exact applicable IDs.",
+                            )
             if is_constraint_sheet and data_rows >= 1:
                 reg_chunk = " ".join(text_parts[reg_text_start:])
                 if reg_chunk:
@@ -956,8 +983,25 @@ def audit_pdf(path, label):
     elif not parsed and info["pages"] == 0 and info["chars"] == 0:
         add_warning(label, "PDF_UNEXTRACTED", "Could not verify PDF text/pages (no pypdf/fitz/pdftotext installed)")
     elif info["pages"] > 0 and info["chars"] == 0:
-        add_warning(label, "PDF_NO_TEXT", f"PDF has {info['pages']} page(s) but 0 extracted text characters")
-    elif parsed and info["pages"] > 0 and 0 < info["chars"] < 250 and SUBSTANTIVE_PDF_RE.search(os.path.basename(str(label).rsplit("::", 1)[-1])):
+        _note = ""
+        try:
+            with open(path, "rb") as fh:
+                _raw_pdf = fh.read(4 * 1024 * 1024)
+            if (
+                b"/Type /Page" in _raw_pdf
+                and b"/Subtype /Image" not in _raw_pdf
+                and b"/Subtype/Image" not in _raw_pdf
+            ):
+                _note = " (no embedded raster images detected — verify pages are not blank)"
+        except OSError:
+            pass
+        add_warning(label, "PDF_NO_TEXT", f"PDF has {info['pages']} page(s) but 0 extracted text characters{_note}")
+    elif (
+        parsed
+        and info["pages"] > 0
+        and (0 < info["chars"] < 500 or (info["pages"] >= 2 and 0 < info["chars"] < 900))
+        and SUBSTANTIVE_PDF_RE.search(os.path.basename(str(label).rsplit("::", 1)[-1]))
+    ):
         add_warning(
             label,
             "STUB_PDF_WARNING",
@@ -1183,6 +1227,7 @@ def audit_csv(path, label):
             pointer_hits = []
             reg_sources = set()
             reg_src_rows = 0
+            scope_vals_by_col = {}
             is_constraint_csv = bool(CONSTRAINT_REG_RE.search(label))
             for r_idx, row in enumerate(rows[1:], 2):
                 if any(str(cell or "").strip() != "" for cell in row):
@@ -1205,6 +1250,8 @@ def audit_csv(path, label):
                                         nickname_hits.append(f"R{r_idx}C{c_idx + 1}='{cs}'")
                                 if VALUE_COL_RE.fullmatch(hdr_c.strip()) and len(pointer_hits) < 6 and POINTER_VALUE_RE.fullmatch(cs):
                                     pointer_hits.append(f"R{r_idx}C{c_idx + 1}='{cs}'")
+                                if SCOPE_COL_RE.fullmatch(hdr_c.strip()):
+                                    scope_vals_by_col.setdefault(hdr_c.strip(), []).append(cs)
             if tmpl_hits:
                 add_defect(label, "CSV_TEMPLATE_PLACEHOLDER", f"Unfilled template placeholder(s) remain: {tmpl_hits[:8]}")
             if REGISTER_NAME_RE.search(label) and data_rows >= 5 and len(headers) >= 3:
@@ -1249,6 +1296,17 @@ def audit_csv(path, label):
                     "REGISTER_POINTER_VALUE_WARNING",
                     f"Register/compliance CSV '{os.path.basename(label)}' contains pointer/non-numeric value(s) ({', '.join(pointer_hits[:6])}); replace table/drawing pointers with explicit atomic numeric limits and units.",
                 )
+            if is_constraint_csv and scope_vals_by_col:
+                for _shdr, _svals in scope_vals_by_col.items():
+                    if len(_svals) >= 5:
+                        _gen_vals = [_v for _v in _svals if GENERIC_SCOPE_WORD_RE.fullmatch(_v)]
+                        _has_struct = any(re.search(r"\d|[A-Z]{2,}|[-_]", _v) for _v in _svals)
+                        if not _has_struct and len(_gen_vals) >= 0.80 * len(_svals):
+                            add_warning(
+                                label,
+                                "REGISTER_GENERIC_SCOPE_WARNING",
+                                f"Register/compliance column '{_shdr}' uses generic labels ({', '.join(sorted(set(_gen_vals))[:6])}) on {len(_gen_vals)}/{len(_svals)} rows with no structured item/zone/circuit/scenario IDs; if sibling deliverables enumerate specific IDs, bind each row to exact applicable IDs.",
+                            )
             contract = _template_contract_for(label)
             if contract is not None and isinstance(contract["sheets"].get("_csv"), list):
                 got_csv_hdrs = {h.strip().lower() for h in headers.values() if h.strip()}
@@ -2331,6 +2389,24 @@ def audit_single_file(path, label, depth=0):
     if ext in (".md", ".txt", ".yaml", ".yml", ".html"):
         with open(path, "r", encoding="utf-8", errors="replace") as fh:
             raw = fh.read()
+        if ext in (".md", ".txt"):
+            bn_md = os.path.basename(str(label).rsplit("::", 1)[-1])
+            if SUBSTANTIVE_MD_RE.search(bn_md):
+                raw_stripped = raw.strip()
+                prose_only = re.sub(r"```[\s\S]*?```", "", raw_stripped).strip()
+                prose_chars = len(prose_only)
+                if "```" in raw_stripped and len(raw_stripped) >= 200 and prose_chars < 300:
+                    add_warning(
+                        label,
+                        "NARRATIVE_JSON_ONLY_WARNING",
+                        f"Engineering basis/narrative document has only {prose_chars} chars of prose outside fenced code/JSON blocks; add explicit prose derivations, governing code/revision precedence, source clauses, and decision rationales alongside any structured JSON block.",
+                    )
+                elif BASIS_DOC_RE.search(bn_md) and len(raw_stripped) >= 120 and 0 < prose_chars < 1100:
+                    add_warning(
+                        label,
+                        "STUB_BASIS_WARNING",
+                        f"Engineering basis/method document has only {prose_chars} chars of prose; verify every governing parameter, revision/code precedence, calculation derivation, worst-case margin, and decision justification is stated explicitly in prose.",
+                    )
         extracted_texts[label] = raw[:200000]
         check_placeholders(label, raw)
         return {"chars": len(raw)}

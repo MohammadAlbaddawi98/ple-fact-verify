@@ -97,6 +97,19 @@ class StreamCut(openai.OpenAIError):
   """Raised when an SSE stream terminates before reporting a finish reason."""
 
 
+try:
+  import httpx
+
+  _STREAM_RETRY_ERRORS: tuple[type[BaseException], ...] = (
+      openai.APIError,
+      StreamCut,
+      httpx.HTTPError,
+      OSError,
+  )
+except ImportError:
+  _STREAM_RETRY_ERRORS = (openai.APIError, StreamCut, OSError)
+
+
 def clip_text(text: str, limit: int) -> str:
   if len(text) <= limit:
     return text
@@ -573,7 +586,7 @@ class ModelClient:
         and any(isinstance(b, dict) and b.get("type") == "image_url" for b in m["content"])
         for m in messages
     )
-    if not has_images or not (IMAGE_UNSUPPORTED.search(error) or self.allow_images):
+    if not has_images or not IMAGE_UNSUPPORTED.search(error):
       return False
     replaced = strip_images_from_messages(messages)
     if not replaced:
@@ -835,7 +848,7 @@ class ModelClient:
         ):
           continue
         raise
-      except (openai.APIError, StreamCut) as exc:
+      except _STREAM_RETRY_ERRORS as exc:
         failure = exc
 
       wait = next(waits, None)

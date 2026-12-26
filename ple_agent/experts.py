@@ -663,6 +663,48 @@ def _check_electrical_feeder(params: dict[str, Any]) -> dict[str, Any]:
         "voltage_drop_pct", vd_pct, max_vd_pct, round_digits, margins, violations, warnings, "%"
     )
 
+    separately_derived = bool(params.get("separately_derived", False))
+    if (
+        params.get("upstream_vd_pct") is not None
+        or params.get("max_cumulative_vd_pct") is not None
+        or params.get("reported_cumulative_vd_pct") is not None
+    ):
+      upstream_vd = (
+          0.0
+          if separately_derived
+          else _to_float(params.get("upstream_vd_pct", 0.0), "upstream_vd_pct")
+      )
+      cum_vd_pct = upstream_vd + vd_pct
+      metrics["upstream_vd_pct"] = round(upstream_vd, 4)
+      metrics["cumulative_vd_pct"] = round(cum_vd_pct, 4)
+      metrics["vd_chain_reset"] = separately_derived
+      if params.get("reported_cumulative_vd_pct") is not None:
+        rep_cum_vd = _to_float(
+            params["reported_cumulative_vd_pct"], "reported_cumulative_vd_pct"
+        )
+        cum_tol = max(0.05, abs(cum_vd_pct) * rel_tol)
+        cum_err = abs(rep_cum_vd - cum_vd_pct)
+        metrics["cumulative_vd_abs_err_pct"] = round(cum_err, 6)
+        if cum_err > cum_tol:
+          violations.append(
+              f"CUMULATIVE_VD_MISMATCH:reported={rep_cum_vd:.3f}% "
+              f"expected={cum_vd_pct:.3f}% (upstream={upstream_vd:.3f}%+"
+              f"segment={vd_pct:.3f}%, reset={separately_derived})"
+          )
+      max_cum_vd = _to_float(
+          params.get("max_cumulative_vd_pct", 5.0), "max_cumulative_vd_pct"
+      )
+      _check_upper_limit(
+          "cumulative_vd_pct",
+          cum_vd_pct,
+          max_cum_vd,
+          round_digits,
+          margins,
+          violations,
+          warnings,
+          "%",
+      )
+
   branch_loads = params.get("branch_loads_kw")
   if isinstance(branch_loads, list) and params.get("reported_total_kw") is not None:
     exact_total = sum(_to_float(v, "branch_loads_kw[]") for v in branch_loads)
@@ -1528,6 +1570,62 @@ def _check_hydraulics_shoring(params: dict[str, Any]) -> dict[str, Any]:
       _check_lower_limit(
           "fs_overturning", fs_ot, min_fs_ot, round_digits, margins, violations, warnings
       )
+
+  # Optional sweep-line peak concurrent resource usage check across schedule intervals
+  raw_intervals = params.get("resource_intervals")
+  if isinstance(raw_intervals, list) and raw_intervals and params.get("resource_cap") is not None:
+    cap_val = _to_float(params["resource_cap"], "resource_cap")
+    rname = str(params.get("resource_name") or "resource").strip() or "resource"
+    runit = str(params.get("resource_unit") or "").strip()
+    inclusive = bool(params.get("inclusive", False))
+    events_by_t: dict[float, list[tuple[int, int, str, float]]] = {}
+    for idx, item in enumerate(raw_intervals):
+      if not isinstance(item, dict):
+        raise ValueError(f"resource_intervals[{idx}] must be an object")
+      iid = str(item.get("id") or f"item_{idx}")
+      t_start = _to_float(item.get("start"), f"resource_intervals[{idx}].start")
+      t_end = _to_float(item.get("end"), f"resource_intervals[{idx}].end")
+      demand = _to_float(item.get("demand"), f"resource_intervals[{idx}].demand")
+      if t_end < t_start:
+        raise ValueError(f"resource_intervals[{idx}] ({iid}): end < start")
+      if demand < 0:
+        raise ValueError(f"resource_intervals[{idx}] ({iid}): demand < 0")
+      events_by_t.setdefault(t_start, []).append((1, idx, iid, demand))
+      end_kind = 2 if (inclusive or t_end == t_start) else 0
+      events_by_t.setdefault(t_end, []).append((end_kind, idx, iid, demand))
+    active: dict[int, tuple[str, float]] = {}
+    peak_val = 0.0
+    peak_time: float | None = None
+    peak_active_ids: list[str] = []
+    for t_cur in sorted(events_by_t):
+      ev_list = events_by_t[t_cur]
+      for kind, idx, _iid, _dem in ev_list:
+        if kind == 0:
+          active.pop(idx, None)
+      for kind, idx, iid, dem in ev_list:
+        if kind == 1:
+          active[idx] = (iid, dem)
+      cur_usage = sum(dem for _, dem in active.values())
+      if peak_time is None or cur_usage > peak_val + 1e-12:
+        peak_val = cur_usage
+        peak_time = t_cur
+        peak_active_ids = sorted(iid for iid, _ in active.values())
+      for kind, idx, _iid, _dem in ev_list:
+        if kind == 2:
+          active.pop(idx, None)
+    metrics[f"peak_{rname}_usage"] = round(peak_val, 4)
+    metrics[f"peak_{rname}_time"] = peak_time
+    metrics[f"peak_{rname}_active_ids"] = peak_active_ids
+    _check_upper_limit(
+        f"peak_{rname}",
+        peak_val,
+        cap_val,
+        round_digits,
+        margins,
+        violations,
+        warnings,
+        runit,
+    )
 
   return _result(
       "hydraulics_shoring",
