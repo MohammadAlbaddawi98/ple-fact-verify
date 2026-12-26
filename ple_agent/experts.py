@@ -21,9 +21,12 @@ _EXPERT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"\b(?:heat\s+rejection|cooling|chiller|hvac|condenser|flow\s+rate|"
             r"mass\s+flow|volumetric\s+flow|gpm|l/s|cfm|pipe\s+velocity|"
             r"duct\s+velocity|pump\s+head|npsh|pressure\s+drop|cfd|les\s+mesh|"
-            r"fire\s+(?:test|solve|suppression|simulation|validation|sprinkler)|"
-            r"thermal|life[- ]?cycle\s+cost|btu/h|btuh|hydronic|flush(?:ing)?|"
-            r"ahu|fan|compressor|boiler|refrigerant|enthalpy|psychrometric)\b",
+            r"fire\s+(?:test|solve|suppression|simulation|validation|sprinkler|case)|"
+            r"thermal(?:\s+validation)?|life[- ]?cycle\s+cost|btu/h|btuh|hydronic|flush(?:ing)?|"
+            r"ahu|fan|compressor|boiler|refrigerant|enthalpy|psychrometric|"
+            r"astm\s*e119|e119|wildfire|plume|resolution\s+index|cell\s+size|"
+            r"mesh\s+resolution|transient\s+solve|heat\s+transfer|conduction|"
+            r"radiation|thermocouple|furnace|turbulence|sgs\b|fvdom)\b",
             re.I,
         ),
     ),
@@ -34,9 +37,12 @@ _EXPERT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"single[- ]?phase|1[- ]?phase|feeder|cable\s+sizing|conductor|"
             r"nec\b|ieee\b|panel\s+schedule|breaker|switchgear|transformer|"
             r"power\s+factor|short[- ]?circuit|arc\s+flash|solar|"
-            r"interconnection|witness\s+test|energization|backfeed|"
+            r"interconnect(?:ion)?|witness\s+test|energization|backfeed|"
             r"division\s+26|conduit|busway|kw\b|kva\b|mva\b|kvar\b|mw\b|"
-            r"device\s+takeoff|receptacle|lighting|ups\b|pdu\b)\b",
+            r"device\s+takeoff|receptacle|lighting|ups\b|pdu\b|"
+            r"export\s+limit|hosting\s+capacity|protection\s+relay|recloser|"
+            r"inverter|substation|conveyance|medium[- ]?voltage|low[- ]?voltage|"
+            r"duct\s*bank)\b",
             re.I,
         ),
     ),
@@ -48,7 +54,9 @@ _EXPERT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"equilibrium|moment\s+(?:capacity|demand)|chord\s+force|"
             r"collector|drag\s+strut|dcr\b|drift|eor\b|structural\s+markup|"
             r"deflection|aisc|aci\s*318|steel\s+deck|fastener|rebar|truss|"
-            r"lateral\s+force|base\s+shear|overturning)\b",
+            r"lateral\s+force|base\s+shear|overturning|"
+            r"joist|girder|snow\s+drift|parapet|uplift|anchorage|embedment|"
+            r"masonry|cmu\b)\b",
             re.I,
         ),
     ),
@@ -60,7 +68,9 @@ _EXPERT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"compaction|proctor|shoring|excavation|spillway|drainage|"
             r"hydrology|stormwater|site\s+model|constructability|"
             r"engineer'?s\s+estimate|landscape|invert\s+elevation|"
-            r"groundwater|water\s+table|soil\s+strata|culvert|weir|retaining\s+wall)\b",
+            r"groundwater|water\s+table|soil\s+strata|culvert|weir|retaining\s+wall|"
+            r"subgrade|embankment|outfall|detention|basin|freeboard|"
+            r"rip[- ]?rap|apron|curb|gutter|hgl\b|egl\b)\b",
             re.I,
         ),
     ),

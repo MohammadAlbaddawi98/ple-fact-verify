@@ -421,6 +421,27 @@ MUTATING_MCP_VERBS = frozenset({
     "reset",
 })
 
+# Tokens that commonly appear as nouns (e.g. `mail_get_draft`, `word_v2_read_comment`,
+# `calendar_v2_list_schedules`) when prefixed by a multiplexed sub-app name.
+# Omit `"post"` so `post_*` remains a strong mutating verb.
+_NOUN_OR_VERB_MUTATORS = frozenset({
+    "draft",
+    "comment",
+    "schedule",
+    "archive",
+    "issue",
+    "tag",
+    "link",
+    "flag",
+    "lock",
+    "mark",
+    "share",
+    "store",
+    "book",
+    "reserve",
+})
+_STRONG_MUTATING_VERBS = MUTATING_MCP_VERBS - _NOUN_OR_VERB_MUTATORS
+
 _SCRATCH_PREFIXES = ("/tmp/", "/var/tmp/", "/dev/shm/")
 
 
@@ -469,12 +490,16 @@ class ActionLedger:
       return True
     if first in READ_ONLY_MCP_VERBS:
       return False
-    # Noun-first names (e.g., `work_package_create`, `email_send`, `status_set`)
-    if tokens[-1] in MUTATING_MCP_VERBS:
+    if any(tok in _STRONG_MUTATING_VERBS for tok in tokens):
       return True
     if tokens[-1] in READ_ONLY_MCP_VERBS:
       return False
-    return any(tok in MUTATING_MCP_VERBS for tok in tokens)
+    for tok in tokens:
+      if tok in READ_ONLY_MCP_VERBS:
+        return False
+      if tok in MUTATING_MCP_VERBS:
+        return True
+    return False
 
   @staticmethod
   def signature(tool_name: str, arguments: dict[str, Any]) -> str:

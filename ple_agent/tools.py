@@ -85,6 +85,34 @@ def unique_tool_name(name: str, taken: Any) -> str:
   return candidate
 
 
+def _detect_server_subapps(
+    server_name: str, tool_names: list[str]
+) -> dict[str, str]:
+  """Splits multiplexed MCP servers (>=10 tools, >=2 prefixes with >=2 tools) into units."""
+  if len(tool_names) < 10:
+    return {tn: server_name for tn in tool_names}
+  prefix_re = re.compile(r"^([a-z][a-z0-9]*(?:_v\d+)?)_", re.I)
+  prefixes: dict[str, str] = {}
+  counts: dict[str, int] = {}
+  for tn in tool_names:
+    m = prefix_re.match(tn)
+    if m:
+      pfx = m.group(1).lower()
+      prefixes[tn] = pfx
+      counts[pfx] = counts.get(pfx, 0) + 1
+  multi_prefixes = {pfx for pfx, cnt in counts.items() if cnt >= 2}
+  if len(multi_prefixes) < 2:
+    return {tn: server_name for tn in tool_names}
+  return {
+      tn: (
+          f"{server_name}:{prefixes[tn]}"
+          if prefixes.get(tn) in multi_prefixes
+          else server_name
+      )
+      for tn in tool_names
+  }
+
+
 BASE_READ_TOOLS = [
     tool_spec(
         "bash",
@@ -412,6 +440,7 @@ class ToolExecutor:
     self.state = state
     self.finish_margin_sec = finish_margin_sec
     self.mcp_map: dict[str, tuple[MCPServerWrapper, dict[str, Any]]] = {}
+    self.mcp_tool_unit: dict[str, str] = {}
     self.mcp_direct_functions: list[dict[str, Any]] = []
     self.mcp_use_catalog = False
     self.mcp_prompt_section = ""
@@ -452,11 +481,20 @@ class ToolExecutor:
       except (taskbridge.TaskError, RuntimeError, ValueError) as exc:
         await self.session.log(f"MCP server {server.name} unavailable: {exc}")
         continue
-      if server.name not in self.state.connected_mcp_servers:
-        self.state.connected_mcp_servers.append(server.name)
+      unit_map = _detect_server_subapps(
+          server.name, [str(t["name"]) for t in server.tools]
+      )
+      units = sorted(set(unit_map.values()))
+      for unit in units:
+        if unit not in self.state.connected_mcp_servers:
+          self.state.connected_mcp_servers.append(unit)
       for t in server.tools:
         raw_name = re.sub(r"[^A-Za-z0-9_-]", "_", f"{server.name}__{t['name']}")
-        self.mcp_map[unique_tool_name(raw_name, self.mcp_map)] = (server, t)
+        exposed_name = unique_tool_name(raw_name, self.mcp_map)
+        self.mcp_map[exposed_name] = (server, t)
+        self.mcp_tool_unit[exposed_name] = unit_map.get(
+            str(t["name"]), server.name
+        )
       await self.session.log(
           f"MCP server {server.name}: connected ({len(server.tools)} tools)"
       )
@@ -514,9 +552,10 @@ class ToolExecutor:
       by_server: dict[str, list[str]] = {}
       ro_by_server: dict[str, list[str]] = {}
       for name, (srv, t) in self.mcp_map.items():
-        by_server.setdefault(srv.name, []).append(name)
+        unit = self.mcp_tool_unit.get(name, srv.name)
+        by_server.setdefault(unit, []).append(name)
         if not self.state.actions.is_mutating_tool(name, t.get("annotations")):
-          ro_by_server.setdefault(srv.name, []).append(name)
+          ro_by_server.setdefault(unit, []).append(name)
       catalog = "\n".join(
           f"- {srv}: {', '.join(names)}" for srv, names in by_server.items()
       )
@@ -1376,8 +1415,15 @@ class ToolExecutor:
           f" {dup['result_preview']}. Skipped to avoid duplicate side effects."
       )
     out = await server.call(t["name"], args)
-    if not out.startswith("error:"):
-      self.state.queried_mcp_servers.add(server.name)
+    if out.startswith("error:"):
+      schema_obj = t.get("inputSchema")
+      if isinstance(schema_obj, dict) and schema_obj:
+        schema_str = json.dumps(schema_obj, ensure_ascii=False)[:1200]
+        out = f"{out}\nExpected inputSchema for `{name}`: {schema_str}"
+    else:
+      self.state.queried_mcp_servers.add(
+          self.mcp_tool_unit.get(name, server.name)
+      )
       self.state.actions.record_success(name, args, out, annotations)
     return out
 

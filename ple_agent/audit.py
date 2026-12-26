@@ -111,7 +111,7 @@ for root in roots:
             d for d in dirnames if not d.startswith(".") and d not in SKIP_DIRS
         )
         depth = dirpath.rstrip("/").count("/") - base_depth
-        if depth > 5:
+        if depth > 6:
             dirnames[:] = []
             continue
         for fn in sorted(filenames):
@@ -335,7 +335,7 @@ for root in roots:
             d for d in dirnames if not d.startswith(".") and d not in SKIP_DIRS
         )
         depth = dirpath.rstrip("/").count("/") - base_depth
-        if depth > 5:
+        if depth > 6:
             dirnames[:] = []
             continue
         for fn in sorted(filenames):
@@ -2393,6 +2393,66 @@ def audit_dxf(path, label):
                         break
                 if bad_coords:
                     add_defect(label, "DXF_NONFINITE_COORD", f"DXF contains non-finite coordinate(s): {bad_coords[:8]}")
+                # Check LWPOLYLINE vertices and extract TEXT/MTEXT/ATTRIB across layouts.
+                lw_bad = []
+                if not bad_coords:
+                    for idx_e, ent in enumerate(msp):
+                        if idx_e >= 5000 or len(lw_bad) >= 8:
+                            break
+                        if ent.dxftype() != "LWPOLYLINE":
+                            continue
+                        try:
+                            for xy in ent.get_points("xy"):
+                                fx, fy = float(xy[0]), float(xy[1])
+                                if not (math.isfinite(fx) and math.isfinite(fy)):
+                                    lw_bad.append(f"entity#{idx_e}.lwpoly=({fx},{fy})")
+                                    break
+                        except Exception:
+                            continue
+                    if lw_bad:
+                        add_defect(label, "DXF_NONFINITE_COORD", f"DXF contains non-finite LWPOLYLINE coordinate(s): {lw_bad[:8]}")
+                text_parts = []
+                ent_seen = 0
+                for layout in getattr(doc, "layouts", (msp,)):
+                    if ent_seen >= 5000:
+                        break
+                    for ent in layout:
+                        if ent_seen >= 5000:
+                            break
+                        ent_seen += 1
+                        et = ent.dxftype()
+                        if et in ("TEXT", "ATTRIB"):
+                            val = getattr(getattr(ent, "dxf", None), "text", "")
+                            if val:
+                                text_parts.append(str(val))
+                        elif et == "MTEXT":
+                            try:
+                                val = ent.plain_text() if hasattr(ent, "plain_text") else getattr(ent, "text", "")
+                            except Exception:
+                                val = getattr(ent, "text", "")
+                            if val:
+                                text_parts.append(str(val))
+                        elif et == "INSERT":
+                            for att in getattr(ent, "attribs", ()) or ():
+                                val = getattr(getattr(att, "dxf", None), "text", "")
+                                if val:
+                                    text_parts.append(str(val))
+                info["text_entities"] = len(text_parts)
+                full_text = "\n".join(text_parts)
+                extracted_texts[label] = full_text[:200000]
+                if full_text:
+                    check_placeholders(label, full_text)
+                bn_dxf = os.path.basename(str(label).rsplit("::", 1)[-1])
+                m_sheet = re.match(r"^([A-Za-z]{1,3})-(\d{2,4}[A-Za-z]?)[_\s-]", bn_dxf)
+                if m_sheet and len(text_parts) >= 5:
+                    s_pfx, s_num = m_sheet.group(1), m_sheet.group(2)
+                    sheet_pat = rf"(?<![A-Za-z0-9]){re.escape(s_pfx)}[\s_-]*{re.escape(s_num)}(?![A-Za-z0-9])"
+                    if not re.search(sheet_pat, full_text, re.I):
+                        add_warning(
+                            label,
+                            "DXF_TITLE_BLOCK_SHEET_WARNING",
+                            f"DXF '{bn_dxf}' has {len(text_parts)} text entities across layouts but none contain sheet ID '{s_pfx}-{s_num}'; verify the title block / sheet border carries the exact sheet identifier.",
+                        )
             except Exception:
                 pass
     except ImportError:
@@ -2408,6 +2468,29 @@ def audit_dxf(path, label):
             add_defect(label, "INVALID_DXF", "Missing DXF SECTION marker")
         elif "EOF" not in tail:
             add_defect(label, "TRUNCATED_DXF", "Missing DXF EOF footer (file appears truncated)")
+        else:
+            try:
+                with open(path, "rb") as fh:
+                    raw_dxf = fh.read(512 * 1024).decode("utf-8", errors="replace")
+                lines = raw_dxf.splitlines()
+                cur_ent = ""
+                text_parts = []
+                for idx_l in range(0, len(lines) - 1, 2):
+                    code = lines[idx_l].strip()
+                    val = lines[idx_l + 1]
+                    if code == "0":
+                        cur_ent = val.strip().upper()
+                    elif cur_ent in ("TEXT", "MTEXT", "ATTRIB") and code in ("1", "3"):
+                        sv = val.strip()
+                        if sv:
+                            text_parts.append(sv)
+                info["text_entities"] = len(text_parts)
+                full_text = "\n".join(text_parts)
+                extracted_texts[label] = full_text[:200000]
+                if full_text:
+                    check_placeholders(label, full_text)
+            except Exception:
+                pass
     except Exception as exc:
         add_defect(label, "CORRUPT_DXF", f"ezdxf failed to open DXF: {exc}")
     return info
@@ -3827,6 +3910,7 @@ ACTIONABLE_WARNING_CODES: frozenset[str] = frozenset({
     "XLSX_EMPTY_TEMPLATE_SHEET_WARNING",
     "UNRESOLVED_COMPETING_READING",
     "STRAY_SCRATCH_FILE_WARNING",
+    "DXF_TITLE_BLOCK_SHEET_WARNING",
 })
 
 
