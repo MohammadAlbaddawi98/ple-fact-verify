@@ -104,6 +104,7 @@ for candidate in (workdir, "/app/output", "/filesystem"):
 seen_entries = 0
 max_entries = 100
 max_fingerprints = 5000
+seen_file_reals = set()
 for root in roots:
     base_depth = root.rstrip("/").count("/")
     for dirpath, dirnames, filenames in os.walk(root):
@@ -118,6 +119,14 @@ for root in roots:
             if fn.startswith("."):
                 continue
             full = os.path.join(dirpath, fn)
+            if not os.path.islink(full):
+                try:
+                    rfull = os.path.realpath(full)
+                except OSError:
+                    rfull = full
+                if rfull in seen_file_reals:
+                    continue
+                seen_file_reals.add(rfull)
             full_norm = full.replace("\\", "/")
             full_low = full_norm.lower()
             bn_low = fn.lower()
@@ -328,6 +337,7 @@ for candidate in (workdir, "/app/output", "/filesystem"):
             roots.append(candidate)
 
 changed = []
+seen_file_reals = set()
 for root in roots:
     base_depth = root.rstrip("/").count("/")
     for dirpath, dirnames, filenames in os.walk(root):
@@ -342,6 +352,14 @@ for root in roots:
             if fn.startswith(".") or fn.endswith(".ple_restore_tmp"):
                 continue
             full = os.path.join(dirpath, fn)
+            if not os.path.islink(full):
+                try:
+                    rfull = os.path.realpath(full)
+                except OSError:
+                    rfull = full
+                if rfull in seen_file_reals:
+                    continue
+                seen_file_reals.add(rfull)
             try:
                 st = os.lstat(full)
                 fp = [st.st_size, st.st_mtime_ns]
@@ -382,6 +400,8 @@ superseded = payload.get("superseded") or []
 stale_facts = payload.get("stale_facts") or []
 template_schemas = payload.get("template_schemas") or {}
 source_documents = payload.get("source_documents") or []
+_lo_cfg = payload.get("has_libreoffice")
+has_libreoffice = True if _lo_cfg is None else bool(_lo_cfg)
 register_texts = []
 
 _TMPL_SUFFIX_RE = re.compile(r"(?:[_-]+(?:template|blank|starter|example|sample))+$", re.I)
@@ -426,11 +446,15 @@ INFORMAL_DOC_NICKNAME_RE = re.compile(
 STRAY_SCRATCH_RE = re.compile(r"^(?:debug|tmp_|temp_|scratch|test_.*|.*_debug|.*_scratch|.*\.bak$|.*\.tmp$)", re.I)
 SUBSTANTIVE_PDF_RE = re.compile(r"(?:calc|memo|report|validation|review|basis|study)", re.I)
 SUBSTANTIVE_MD_RE = re.compile(
-    r"(?:design[_-]?basis|basis[_-]?of[_-]?design|method[_-]?note|review[_-]?memo|validation[_-]?memo|disposition|feasibility|engineering[_-]?report|calc(?:ulation)?s?[_-]?(?:memo|report|summary))",
+    r"(?:design[_-]?basis|basis[_-]?of[_-]?design|method[_-]?note|review[_-]?memo|validation[_-]?memo|disposition|feasibility|engineering[_-]?report|study[_-]?report|technical[_-]?report|design[_-]?report|final[_-]?report|conveyance[_-]?report|calc(?:ulation)?s?[_-]?(?:memo|report|summary))",
     re.I,
 )
 BASIS_DOC_RE = re.compile(
     r"(?:design[_-]?basis|basis[_-]?of[_-]?design|method[_-]?note)",
+    re.I,
+)
+REPORT_DOC_RE = re.compile(
+    r"(?:study[_-]?report|technical[_-]?report|design[_-]?report|engineering[_-]?report|final[_-]?report|conveyance[_-]?report|calc(?:ulation)?s?[_-]?report)",
     re.I,
 )
 SCOPE_COL_RE = re.compile(
@@ -451,6 +475,10 @@ ITEM_SKIP_SHEET_RE = re.compile(
     re.I,
 )
 ITEM_SKIP_VAL_RE = re.compile(r"^(?:total|totals|subtotal|summary|all|site|global|n/?a|none|-+)$", re.I)
+OPTIONAL_EMPTY_SHEET_RE = re.compile(
+    r"(?:exception|waiver|override|legend|readme|instruction|changelog|notes?$)",
+    re.I,
+)
 CALC_COL_RE = re.compile(
     r"(?:cost|usd|rate|total|price|hours|mh|qty|quantity|length|ampacity|voltage|current|load|force|shear|moment|drift|deflection|velocity|flow|head|pressure|margin|dcr|ratio|status|pass|admissible|size|items_bound|applies_to)",
     re.I,
@@ -770,6 +798,16 @@ def audit_xlsx(path, label):
             if (
                 is_constraint_sheet
                 and len(header_map) >= 3
+                and data_rows == 0
+            ):
+                add_warning(
+                    label,
+                    "REGISTER_EMPTY_SHEET_WARNING",
+                    f"Register/findings sheet '{name}' has 0 populated data rows (header only); populate EVERY governing constraint, code clause, catalog limit, and site/RFI finding with verbatim source document IDs before finalizing.",
+                )
+            elif (
+                is_constraint_sheet
+                and len(header_map) >= 3
                 and 0 < data_rows < 15
             ):
                 add_warning(
@@ -855,11 +893,18 @@ def audit_xlsx(path, label):
         stale_total = info["stale_formula_caches"] + (
             info["blank_if_formulas"] if all_blank_if_unrecalc else 0
         )
-        add_defect(
-            label,
-            "STALE_XLSX_CACHE",
-            f"{stale_total} of {info['formula_cells']} formula cells have None cached values (recalculate with LibreOffice or populate cached values).",
-        )
+        if has_libreoffice:
+            add_defect(
+                label,
+                "STALE_XLSX_CACHE",
+                f"{stale_total} of {info['formula_cells']} formula cells have None cached values (recalculate with LibreOffice or populate cached values).",
+            )
+        else:
+            add_warning(
+                label,
+                "STALE_XLSX_CACHE_NO_LIBREOFFICE",
+                f"{stale_total} of {info['formula_cells']} formula cells have None cached values and LibreOffice is not installed in this container; preserve live Excel formulas (do NOT overwrite formulas with static numbers just to clear openpyxl None caches).",
+            )
     # Inspect worksheet XML inside the XLSX ZIP for hidden rows/columns so hidden data is not missed.
     try:
         with zipfile.ZipFile(path, "r") as zf:
@@ -958,7 +1003,7 @@ def audit_xlsx(path, label):
                         "XLSX_TEMPLATE_SCHEMA_MISMATCH",
                         f"Sheet '{req_sheet}' is missing required template column(s): {missing_hdrs[:8]}",
                     )
-                if wb_has_any_data and not ITEM_SKIP_SHEET_RE.search(str(req_sheet)) and sheet_data_rows.get(rs_low, 0) == 0:
+                if wb_has_any_data and not OPTIONAL_EMPTY_SHEET_RE.search(str(req_sheet)) and sheet_data_rows.get(rs_low, 0) == 0:
                     add_warning(
                         label,
                         "XLSX_EMPTY_TEMPLATE_SHEET_WARNING",
@@ -2585,6 +2630,12 @@ def audit_single_file(path, label, depth=0):
                         "STUB_BASIS_WARNING",
                         f"Engineering basis/method document has only {prose_chars} chars of prose; verify every governing parameter, revision/code precedence, calculation derivation, worst-case margin, and decision justification is stated explicitly in prose.",
                     )
+                elif REPORT_DOC_RE.search(bn_md) and len(raw_stripped) >= 80 and 0 < prose_chars < 1200:
+                    add_warning(
+                        label,
+                        "STUB_BASIS_WARNING",
+                        f"Engineering report '{bn_md}' has only {prose_chars} chars of prose; verify complete per-item recommendations, alternatives analysis, governing constraints, and calculation derivations are stated explicitly.",
+                    )
         extracted_texts[label] = raw[:200000]
         check_placeholders(label, raw)
         return {"chars": len(raw)}
@@ -3967,6 +4018,7 @@ def build_audit_command(
     stale_facts: list[dict[str, Any]] | None = None,
     template_schemas: dict[str, Any] | None = None,
     source_documents: list[str] | None = None,
+    has_libreoffice: bool | None = None,
 ) -> str:
   """Returns a safe bash command executing the deterministic reopened-file auditor."""
   payload = {
@@ -3976,6 +4028,7 @@ def build_audit_command(
       "stale_facts": stale_facts or [],
       "template_schemas": template_schemas or {},
       "source_documents": source_documents or [],
+      "has_libreoffice": has_libreoffice,
   }
   return _python_exec_cmd(_AUDIT_PY, payload_obj=payload)
 
@@ -4007,6 +4060,7 @@ def parse_audit_output(stdout: str) -> dict[str, Any]:
 
 ACTIONABLE_WARNING_CODES: frozenset[str] = frozenset({
     "REGISTER_UNCITED_SOURCES_WARNING",
+    "REGISTER_EMPTY_SHEET_WARNING",
     "REGISTER_LOW_COVERAGE_WARNING",
     "REGISTER_GENERIC_SCOPE_WARNING",
     "REGISTER_SINGLE_SOURCE_WARNING",

@@ -684,7 +684,9 @@ class ToolExecutor:
           only_dir = next(iter(top_dirs))
           self.state.project_root = posixpath.join(self.session.workdir.rstrip("/"), only_dir)
       pkgs = ", ".join(sorted((data.get("packages") or {}).keys())) or "(none)"
-      cli = ", ".join(sorted((data.get("cli_tools") or {}).keys())) or "(none)"
+      cli_map = data.get("cli_tools") if isinstance(data.get("cli_tools"), dict) else {}
+      self.state.has_libreoffice = bool(cli_map.get("libreoffice") or cli_map.get("soffice"))
+      cli = ", ".join(sorted(cli_map.keys())) or "(none)"
       entries = data.get("entries") or []
       entries_str = "\n".join(f"  {e}" for e in entries[:60]) or "  (empty)"
       proj_line = (
@@ -922,6 +924,7 @@ class ToolExecutor:
         stale_facts=stale,
         template_schemas=self.state.template_schemas,
         source_documents=self.state.source_documents,
+        has_libreoffice=self.state.has_libreoffice,
     )
     left = self.session.time_left() if hasattr(self.session, "time_left") else None
     audit_to = 120 if left is None else max(15, min(120, int(left - self.finish_margin_sec)))

@@ -607,6 +607,7 @@ class WorkspaceState:
     self.verifier_actionable_warnings: list[dict[str, Any]] = []
     self.connected_mcp_servers: list[str] = []
     self.queried_mcp_servers: set[str] = set()
+    self.has_libreoffice: bool | None = None
 
   def unqueried_mcp_servers(self) -> list[str]:
     return [s for s in self.connected_mcp_servers if s not in self.queried_mcp_servers]
