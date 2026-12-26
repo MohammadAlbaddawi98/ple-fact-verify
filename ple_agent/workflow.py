@@ -213,6 +213,69 @@ def should_trigger_repair(
   return False, "no actionable defects"
 
 
+def _dedup_superseded_file_reads(
+    messages: list[dict[str, Any]], unread: set[int]
+) -> int:
+  """Replaces earlier duplicate `read_file` tool outputs during compaction."""
+  call_map: dict[str, tuple[str, dict[str, Any]]] = {}
+  for m in messages:
+    if m.get("role") != "assistant":
+      continue
+    for tc in m.get("tool_calls") or ():
+      if not isinstance(tc, dict):
+        continue
+      tc_id = str(tc.get("id") or "")
+      fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+      name = str(fn.get("name") or tc.get("name") or "")
+      if not tc_id or not name:
+        continue
+      raw_args = fn.get("arguments", tc.get("arguments"))
+      if isinstance(raw_args, dict):
+        args_dict = raw_args
+      elif isinstance(raw_args, str):
+        try:
+          parsed = json.loads(raw_args)
+        except ValueError:
+          continue
+        if not isinstance(parsed, dict):
+          continue
+        args_dict = parsed
+      else:
+        continue
+      call_map[tc_id] = (name, args_dict)
+
+  groups: dict[tuple[str, Any, Any], list[tuple[int, str]]] = {}
+  for idx, m in enumerate(messages):
+    if m.get("role") != "tool":
+      continue
+    tc_id = str(m.get("tool_call_id") or "")
+    entry = call_map.get(tc_id)
+    if not entry or entry[0] != "read_file":
+      continue
+    args_dict = entry[1]
+    path = str(args_dict.get("path") or "").strip()
+    if not path:
+      continue
+    key = (path, args_dict.get("offset"), args_dict.get("limit"))
+    groups.setdefault(key, []).append((idx, path))
+
+  replaced = 0
+  for items in groups.values():
+    if len(items) < 2:
+      continue
+    for idx, path in items[:-1]:
+      msg = messages[idx]
+      content = str(msg.get("content") or "")
+      if id(msg) in unread or len(content) <= 600:
+        continue
+      msg["content"] = (
+          f"[... superseded earlier read_file({path}) removed during compaction;"
+          " latest copy retained below ...]"
+      )
+      replaced += 1
+  return replaced
+
+
 def _prune_old_images(messages: list[dict[str, Any]], keep_last: int = 4) -> int:
   """Keeps raw `image_url` blocks in the newest `keep_last` image messages and strips older ones."""
   kept = 0
@@ -1164,6 +1227,18 @@ class WorkflowRunner:
       self.client.set_prompt_tokens(messages, self.client.estimate_tokens(messages))
       if force and (
           not self.client.context_window
+          or self.client.prompt_tokens_for(messages) <= self.client.compact_threshold()
+      ):
+        return True
+    deduped = _dedup_superseded_file_reads(messages, unread)
+    if deduped:
+      await self.session.log(
+          f"compaction: deduplicated {deduped} superseded read_file output(s)"
+      )
+      self.client.set_prompt_tokens(messages, self.client.estimate_tokens(messages))
+      if (
+          not force
+          or not self.client.context_window
           or self.client.prompt_tokens_for(messages) <= self.client.compact_threshold()
       ):
         return True

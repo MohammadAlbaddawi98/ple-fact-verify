@@ -128,9 +128,10 @@ BASE_READ_TOOLS = [
     tool_spec(
         "read_file",
         "Read a UTF-8 text file from the task container. Optional 1-based offset"
-        " and limit return line-numbered slices for long files. NEVER use on"
-        " binary files (.xlsx, .pdf, .docx, .zip, .ifc, .dxf, images); use"
-        " view_image for images/PDF drawing pages and bash with python3 for"
+        " and limit return line-numbered slices for long files (large unpaged"
+        " files >12 KB or >350 lines auto-page with line numbers). NEVER use on"
+        " binary files (.xlsx, .pdf, .docx, .zip, .ifc, .dxf, images);"
+        " use view_image for images/PDF drawing pages and bash with python3 for"
         " other binary files.",
         ["path"],
         path={"type": "string"},
@@ -1545,7 +1546,27 @@ class ToolExecutor:
     decoded = data.decode("utf-8", "replace")
     fb_prefix = f"[resolved via project_root: {resolved}]\n" if used_fallback else ""
     if offset is None and limit is None:
-      return fb_prefix + (decoded or "(empty file)")
+      if len(decoded) <= 12000 and decoded.count("\n") <= 350:
+        return fb_prefix + (decoded or "(empty file)")
+      lines = decoded.splitlines()
+      max_lines = 300
+      max_chars = max(4000, self.config.tool_result_chars - 2000)
+      shown_auto: list[str] = []
+      used_chars = len(fb_prefix)
+      for n, line in enumerate(lines[:max_lines], 1):
+        entry = f"{n:6d}\t{line}"
+        if shown_auto and used_chars + len(entry) + 1 > max_chars:
+          break
+        shown_auto.append(entry)
+        used_chars += len(entry) + 1
+      shown_end = len(shown_auto)
+      footer = (
+          f"\n[lines 1-{shown_end} of {len(lines)} ({len(decoded)} chars);"
+          f" use read_file(path, offset={shown_end + 1}, limit=300) to page"
+          " further or bash/python3 to search specific sections; avoid"
+          " repeatedly re-reading the full file after small edits]"
+      )
+      return fb_prefix + "\n".join(shown_auto) + footer
     lines = decoded.splitlines()
     if not lines:
       return fb_prefix + f"{resolved} is empty"
