@@ -446,6 +446,26 @@ class ToolExecutor:
     self.mcp_prompt_section = ""
     self.mcp_verifier_prompt_section = ""
     self._preflight_captured = False
+    self._fresh_audit_cache: tuple[tuple[str, ...], dict[str, Any], str] | None = None
+
+  def _invalidate_audit_cache(self) -> None:
+    self._fresh_audit_cache = None
+
+  def _project_root_fallback(self, resolved: str) -> str | None:
+    """Maps a missing workdir-relative read path into detected `project_root`."""
+    proot = self.state.project_root
+    if not proot:
+      return None
+    wd = self.session.workdir.rstrip("/") + "/"
+    pr = proot.rstrip("/")
+    if not resolved.startswith(wd):
+      return None
+    if resolved == pr or resolved.startswith(pr + "/"):
+      return None
+    rel = resolved[len(wd):]
+    if not rel:
+      return None
+    return posixpath.normpath(posixpath.join(pr, rel))
 
   def resolve_path(self, path: str) -> str:
     if path.startswith("/"):
@@ -790,6 +810,8 @@ class ToolExecutor:
         return []
       data = json.loads(lines[-1])
       changed = [str(p) for p in (data.get("changed") or []) if isinstance(p, str)]
+      if set(changed) != set(self.state.discovered_paths):
+        self._invalidate_audit_cache()
       self.state.update_discovered(changed)
       return changed
     except Exception:  # pylint: disable=broad-exception-caught
@@ -807,6 +829,15 @@ class ToolExecutor:
       await self.discover_modified_deliverables()
     raw_paths = paths or self.state.candidate_deliverable_paths()
     resolved = list(dict.fromkeys(self.resolve_audit_path(p) for p in raw_paths if p))
+    if (
+        resolved
+        and not track_verifier
+        and self._fresh_audit_cache is not None
+        and self._fresh_audit_cache[0] == tuple(resolved)
+    ):
+      cached_rep, cached_sum = self._fresh_audit_cache[1], self._fresh_audit_cache[2]
+      self.state.last_audit = cached_rep
+      return cached_rep, cached_sum
     stale = [
         {
             "fact_id": f.fact_id,
@@ -927,7 +958,10 @@ class ToolExecutor:
           parsed, resolved, actionable_codes=audit.ACTIONABLE_WARNING_CODES
       )
     self.state.last_audit = parsed
-    return parsed, audit.format_audit_summary(parsed)
+    summary_str = audit.format_audit_summary(parsed)
+    if not track_verifier:
+      self._fresh_audit_cache = (tuple(resolved), parsed, summary_str)
+    return parsed, summary_str
 
   async def _run_host_ifc_fallback(self, parsed: dict[str, Any]) -> None:
     """Audits IFC files on the harness host when the task container lacks `ifcopenshell`."""
@@ -1063,7 +1097,13 @@ class ToolExecutor:
     resolved = list(dict.fromkeys(self.canonical_disk_path(p) for p in raw_paths if p))
     if not resolved:
       return "snapshot skipped: no deliverable paths to snapshot"
-    report, summary = await self.run_audit(resolved, discover=False)
+    if (
+        self._fresh_audit_cache is not None
+        and self._fresh_audit_cache[0] == tuple(resolved)
+    ):
+      report, summary = self._fresh_audit_cache[1], self._fresh_audit_cache[2]
+    else:
+      report, summary = await self.run_audit(resolved, discover=False)
     snap_id = f"snap_{len(self.state.snapshots) + 1:02d}"
     cmd = audit.build_snapshot_command(
         self.state.scratch_dir, snap_id, resolved
@@ -1110,6 +1150,7 @@ class ToolExecutor:
     )
     if snap_rec is not None:
       self.state.restore_paths_to_snapshot(snap_rec)
+    self._invalidate_audit_cache()
     return f"Rolled back deliverables atomically to snapshot {target}: {res.get('output', '').strip()}"
 
   async def cleanup_scratch(self) -> None:
@@ -1317,6 +1358,7 @@ class ToolExecutor:
           bool(args.get("replace_all", False)),
       )
     if name == "record_requirement":
+      self._invalidate_audit_cache()
       raw_items = args.get("items")
       if isinstance(raw_items, list):
         if not raw_items:
@@ -1338,6 +1380,7 @@ class ToolExecutor:
       rec = self.state.checklist.upsert(**filtered)
       return f"Recorded requirement {rec.req_id} ({rec.status})"
     if name == "record_fact":
+      self._invalidate_audit_cache()
       raw_items = args.get("items")
       if isinstance(raw_items, list):
         if not raw_items:
@@ -1371,6 +1414,7 @@ class ToolExecutor:
         msg += f" | INVALIDATED dependent facts: {', '.join(invalidated)}"
       return msg
     if name == "invalidate_fact":
+      self._invalidate_audit_cache()
       if not args.get("fact_id"):
         return "error: invalidate_fact requires 'fact_id'"
       affected = self.state.facts.invalidate(
@@ -1424,10 +1468,13 @@ class ToolExecutor:
       self.state.queried_mcp_servers.add(
           self.mcp_tool_unit.get(name, server.name)
       )
+      if self.state.actions.is_mutating_tool(name, annotations):
+        self._invalidate_audit_cache()
       self.state.actions.record_success(name, args, out, annotations)
     return out
 
   async def _bash(self, command: str, timeout_sec: int = 120) -> str:
+    self._invalidate_audit_cache()
     cap = int(self.session.limits.get("exec_timeout_sec") or 600)
     left = self.session.time_left()
     if left is not None:
@@ -1435,6 +1482,7 @@ class ToolExecutor:
     res = await self.session.exec(
         command, taskbridge.positive_int(timeout_sec, 120, cap)
     )
+    self._invalidate_audit_cache()
     note = " (timed out)" if res.get("timed_out") else ""
     return (
         f"exit code {res['exit_code']}{note}\n"
@@ -1461,21 +1509,34 @@ class ToolExecutor:
           " (python3 with openpyxl/pymupdf/python-docx/zipfile/etc.)"
           " instead of read_file."
       )
-    data = await self.session.read_file(resolved)
+    used_fallback = False
+    try:
+      data = await self.session.read_file(resolved)
+    except taskbridge.TaskError:
+      alt = self._project_root_fallback(resolved)
+      if not alt:
+        raise
+      try:
+        data = await self.session.read_file(alt)
+      except taskbridge.TaskError:
+        raise
+      resolved = alt
+      used_fallback = True
     if b"\0" in data[:8192]:
       return (
           f"{resolved} is a binary file ({len(data)} bytes); inspect with bash"
           " (python3, openpyxl, pypdf, unzip -l, ...)"
       )
     decoded = data.decode("utf-8", "replace")
+    fb_prefix = f"[resolved via project_root: {resolved}]\n" if used_fallback else ""
     if offset is None and limit is None:
-      return decoded or "(empty file)"
+      return fb_prefix + (decoded or "(empty file)")
     lines = decoded.splitlines()
     if not lines:
-      return f"{resolved} is empty"
+      return fb_prefix + f"{resolved} is empty"
     start = taskbridge.positive_int(offset if offset is not None else 1, 1)
     if start > len(lines):
-      return (
+      return fb_prefix + (
           f"{resolved} has {len(lines)} line{'' if len(lines) == 1 else 's'};"
           f" offset {start} is past the end"
       )
@@ -1487,7 +1548,7 @@ class ToolExecutor:
         if len(shown) < len(lines)
         else ""
     )
-    return body + more
+    return fb_prefix + body + more
 
   @staticmethod
   def _detect_image_mime(data: bytes) -> str | None:
@@ -1534,7 +1595,14 @@ class ToolExecutor:
       try:
         raw_bytes = await self.session.read_file(resolved)
       except taskbridge.TaskError as exc:
-        return f"error: could not read {resolved}: {exc}", []
+        alt = self._project_root_fallback(resolved)
+        if not alt:
+          return f"error: could not read {resolved}: {exc}", []
+        try:
+          raw_bytes = await self.session.read_file(alt)
+          resolved = alt
+        except taskbridge.TaskError:
+          return f"error: could not read {resolved}: {exc}", []
       mime = self._detect_image_mime(raw_bytes)
       if mime and 0 < len(raw_bytes) <= MAX_VIEW_IMAGE_BYTES:
         b64 = base64.b64encode(raw_bytes).decode("ascii")
@@ -1560,6 +1628,32 @@ class ToolExecutor:
       info = json.loads(lines[-1])
     except ValueError:
       return f"error: unreadable image renderer output: {lines[-1][:200]}", []
+    if not info.get("ok"):
+      err_low = str(info.get("error") or "").lower()
+      alt = self._project_root_fallback(resolved)
+      if alt and any(tok in err_low for tok in ("not found", "no such file", "does not exist")):
+        alt_cmd = audit.build_render_image_command(
+            alt,
+            self.state.scratch_dir,
+            page=page,
+            dpi=dpi,
+            crop=crop,
+            max_bytes=3_500_000,
+        )
+        alt_res = await self.session.exec(alt_cmd, timeout_sec=45)
+        alt_lines = (
+            [ln.strip() for ln in (alt_res.get("output") or "").splitlines() if ln.strip()]
+            if alt_res.get("exit_code") == 0
+            else []
+        )
+        if alt_lines:
+          try:
+            alt_info = json.loads(alt_lines[-1])
+            if alt_info.get("ok"):
+              resolved = alt
+              info = alt_info
+          except ValueError:
+            pass
     if not info.get("ok"):
       return f"error: {info.get('error') or 'failed to render image'}", []
     tmp_path = str(info["tmp_path"])
@@ -1615,18 +1709,22 @@ class ToolExecutor:
       raise
 
   async def _write_file(self, path: str, content: str, append: bool) -> str:
+    self._invalidate_audit_cache()
     resolved = self.resolve_path(path)
     if append:
       size = await self.session.write_file(resolved, content, append=True)
       self.state.mark_modified(resolved)
+      self._invalidate_audit_cache()
       return f"{resolved} now holds {size} bytes"
     size = await self._atomic_write_text(resolved, content)
     self.state.mark_modified(resolved)
+    self._invalidate_audit_cache()
     return f"{resolved} now holds {size} bytes"
 
   async def _edit_file(
       self, path: str, old_text: str, new_text: str, replace_all: bool
   ) -> str:
+    self._invalidate_audit_cache()
     resolved = self.resolve_path(path)
     text = (await self.session.read_file(resolved)).decode("utf-8")
     count = text.count(old_text) if old_text else 0
@@ -1640,4 +1738,5 @@ class ToolExecutor:
     updated = text.replace(old_text, new_text, -1 if replace_all else 1)
     await self._atomic_write_text(resolved, updated)
     self.state.mark_modified(resolved)
+    self._invalidate_audit_cache()
     return f"replaced {count if replace_all else 1} occurrence(s) in {resolved}"

@@ -622,7 +622,10 @@ class WorkspaceState:
       actionable_codes: frozenset[str] | set[str] | None = None,
   ) -> None:
     new_defects = [
-        d for d in (report.get("hard_defects") or []) if isinstance(d, dict)
+        d
+        for d in (report.get("hard_defects") or [])
+        if isinstance(d, dict)
+        and not is_scratch_path(str(d.get("path") or ""), self.scratch_dir)
     ]
     failed_paths = {str(d.get("path") or "") for d in new_defects}
     cleared_paths = {
@@ -652,7 +655,9 @@ class WorkspaceState:
       new_aw = [
           w
           for w in (report.get("warnings") or [])
-          if isinstance(w, dict) and str(w.get("code") or "") in actionable_codes
+          if isinstance(w, dict)
+          and str(w.get("code") or "") in actionable_codes
+          and not is_scratch_path(str(w.get("path") or ""), self.scratch_dir)
       ]
       seen_aw = {
           (str(w.get("path") or ""), str(w.get("code") or ""))

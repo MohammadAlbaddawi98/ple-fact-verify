@@ -46,6 +46,10 @@ HIGH_SEVERITY = frozenset({
     "REVISION_CONFLICT",
     "AMBIGUITY_FLIP",
 })
+_FACT_LEDGER_DEFECT_CODES = frozenset({
+    "STALE_DEPENDENT_FACT",
+    "STALE_REVISION_VALUE",
+})
 SEVERITY_RE = re.compile(
     r"\[(" + "|".join(SEVERITY_TAGS) + r")\]", re.IGNORECASE
 )
@@ -389,6 +393,76 @@ class WorkflowRunner:
     # Always run zero-token deterministic audit if deliverables exist.
     audit_report, audit_summary = await self.tools.run_audit()
     await self.session.log(f"post-solve audit: ok={audit_report.get('ok')}")
+
+    # Warm-cache pre-verify deterministic export-fix gate: fix concrete export
+    # defects (corrupt/missing/stale-cache/schema) while Solver's ~95%-cached KV
+    # prefix is still hot, BEFORE launching the cold Fresh Blind Verifier.
+    # Pure Fact-Ledger/revision conflicts still route directly to Blind Verifier.
+    if (
+        verify_enabled
+        and not audit_report.get("ok")
+        and self.config.max_repair_rounds > 0
+        and self._has_time_for(solver_reserve + 90.0)
+    ):
+      export_hard = [
+          d
+          for d in (audit_report.get("hard_defects") or [])
+          if isinstance(d, dict)
+          and str(d.get("code") or "") not in _FACT_LEDGER_DEFECT_CODES
+      ]
+      if export_hard:
+        pre_ef_snap = None
+        if self.state.candidate_deliverable_paths():
+          await self.tools.take_snapshot("pre_exportfix_baseline")
+          pre_ef_snap = self.state.snapshots[-1] if self.state.snapshots else None
+        pre_ef_paths = self._resolved_candidate_paths()
+        pre_ef_hard = list(audit_report.get("hard_defects") or [])
+        pre_ef_summary = summary
+        await self.session.log(
+            f"pre-verify warm-cache export-fix triggered ({len(export_hard)} export hard defect(s))"
+        )
+        work_messages.append({
+            "role": "user",
+            "content": (
+                "Pre-verify deterministic export audit found actionable hard"
+                f" defects on disk:\n{audit_summary}\n\nFix these export"
+                " defects cleanly before independent blind verification,"
+                " re-run audit_deliverables to verify, and reply with your"
+                " updated factual summary."
+            ),
+        })
+        ef_summary = await self._run_loop(
+            work_messages,
+            solver_tools,
+            reserve_sec=solver_reserve,
+            role="repair",
+            read_only=False,
+            update_final=True,
+            max_turns=12,
+        )
+        post_ef_audit, post_ef_summary = await self.tools.run_audit()
+        post_ef_hard = list(post_ef_audit.get("hard_defects") or [])
+        post_ef_paths = self._resolved_candidate_paths()
+        do_rb, rb_reason = should_rollback_repair(
+            pre_ef_hard,
+            post_ef_hard,
+            pre_ef_paths,
+            post_ef_paths,
+            post_ef_audit.get("files") or {},
+        )
+        if pre_ef_snap is not None and do_rb:
+          extra_ef = sorted(post_ef_paths - pre_ef_paths)
+          rb_msg = await self.tools.rollback_snapshot(
+              pre_ef_snap.snapshot_id, remove_extra_paths=extra_ef
+          )
+          self.session.final_message = pre_ef_summary
+          await self.session.log(
+              f"ROLLBACK triggered (pre-verify export-fix): {rb_reason}. {rb_msg}"
+          )
+          audit_report, audit_summary = await self.tools.run_audit(discover=False)
+        else:
+          summary = ef_summary or summary
+          audit_report, audit_summary = post_ef_audit, post_ef_summary
 
     # Even in `single` mode, if deterministic audit catches a fatal export defect
     # (e.g., stale XLSX cache, corrupt ZIP, missing deliverable) and time allows,

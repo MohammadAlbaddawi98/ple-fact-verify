@@ -434,7 +434,7 @@ BASIS_DOC_RE = re.compile(
     re.I,
 )
 SCOPE_COL_RE = re.compile(
-    r"^(?:items?[_ ]?bound|applies?[_ ]?to|bound[_ ]?items?|scope[_ ]?ids?)$",
+    r"^(?:items?(?:[_ ]?bound)?|applies?[_ ]?to|bound[_ ]?items?|scope[_ ]?ids?)$",
     re.I,
 )
 GENERIC_SCOPE_WORD_RE = re.compile(r"^[a-z]{2,18}$")
@@ -2532,7 +2532,7 @@ def audit_single_file(path, label, depth=0):
                         "NARRATIVE_JSON_ONLY_WARNING",
                         f"Engineering basis/narrative document has only {prose_chars} chars of prose outside fenced code/JSON blocks; add explicit prose derivations, governing code/revision precedence, source clauses, and decision rationales alongside any structured JSON block.",
                     )
-                elif BASIS_DOC_RE.search(bn_md) and len(raw_stripped) >= 120 and 0 < prose_chars < 1100:
+                elif BASIS_DOC_RE.search(bn_md) and len(raw_stripped) >= 120 and 0 < prose_chars < 2000:
                     add_warning(
                         label,
                         "STUB_BASIS_WARNING",
