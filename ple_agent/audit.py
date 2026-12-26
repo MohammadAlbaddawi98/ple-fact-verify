@@ -50,7 +50,7 @@ def _python_exec_cmd(script: str, payload_obj: dict[str, Any] | None = None, raw
 # Also captures baseline file fingerprints `(size, mtime_ns)` so newly created or
 # modified deliverables produced via `bash` scripts can be discovered automatically.
 _PREFLIGHT_PY = r"""
-import csv, json, os, re, shutil, sys, time
+import csv, itertools, json, os, re, shutil, sys, time
 
 workdir = sys.argv[1] if len(sys.argv) > 1 else os.getcwd()
 out = {
@@ -188,6 +188,31 @@ for root in roots:
                     out["entries"].append("... (truncated at 100 entries)")
 
 # Extract compact template schemas (strict templates prioritized first, bounded to 12).
+def _pick_xlsx_header_row(top_rows):
+    if not top_rows:
+        return None, None
+    def _row_ne(row):
+        return [
+            (idx, str(v).strip(), not isinstance(v, (int, float)))
+            for idx, v in enumerate(row or ())
+            if v is not None and str(v).strip()
+        ]
+    r0_ne = _row_ne(top_rows[0])
+    if len(r0_ne) >= 3:
+        return 0, [s for _, s, _ in r0_ne][:30]
+    for i in range(1, len(top_rows)):
+        ne = _row_ne(top_rows[i])
+        if len(ne) >= 3:
+            str_hdrs = sum(
+                1 for _, s, is_str in ne
+                if is_str and not re.fullmatch(r"[-+]?\d+(?:\.\d+)?%?", s)
+            )
+            if str_hdrs >= 2:
+                return i, [s for _, s, _ in ne][:30]
+    if r0_ne:
+        return 0, [s for _, s, _ in r0_ne][:30]
+    return None, None
+
 _tmpl_candidates.sort(key=lambda t: (t[0], t[1]))
 _openpyxl_mod = None
 _openpyxl_tried = False
@@ -223,17 +248,15 @@ for _prio, tpath, bn_low, ext, is_strict in _tmpl_candidates:
                 try:
                     for sname in wb.sheetnames[:24]:
                         ws = wb[sname]
-                        it = ws.iter_rows(values_only=True)
-                        r0 = next(it, None)
-                        r1 = next(it, None)
-                        if r0:
-                            hdrs = [str(h).strip() for h in r0 if h is not None and str(h).strip()]
-                            if hdrs:
-                                sheets[str(sname)] = hdrs[:30]
-                                if r1:
-                                    example_rows[str(sname)] = [
-                                        "" if c is None else str(c).strip()[:60] for c in r1[:12]
-                                    ]
+                        top_rows = list(itertools.islice(ws.iter_rows(values_only=True), 7))
+                        hdr_idx, hdrs = _pick_xlsx_header_row(top_rows)
+                        if hdrs:
+                            sheets[str(sname)] = hdrs
+                            if hdr_idx is not None and hdr_idx + 1 < len(top_rows) and top_rows[hdr_idx + 1]:
+                                example_rows[str(sname)] = [
+                                    "" if c is None else str(c).strip()[:60]
+                                    for c in top_rows[hdr_idx + 1][:12]
+                                ]
                 finally:
                     wb.close()
         elif ext == ".json":
@@ -584,12 +607,37 @@ def audit_xlsx(path, label):
             skip_item_sheet = bool(ITEM_SKIP_SHEET_RE.search(name))
             data_rows = 0
             reg_text_start = len(text_parts)
+            pair_iter = itertools.zip_longest(
+                ws_f.iter_rows(values_only=True),
+                ws_v.iter_rows(values_only=True),
+                fillvalue=(),
+            )
+            lead_pairs = list(itertools.islice(pair_iter, 6))
+            header_row_idx = 1
+            if lead_pairs:
+                def _eff_row_ne(rf, rv):
+                    out = []
+                    for _vf, _vv in itertools.zip_longest(rf or (), rv or (), fillvalue=None):
+                        _eff = _vv if _vv is not None else _vf
+                        if _eff is not None and str(_eff).strip() != "":
+                            out.append(_eff)
+                    return out
+                r1_ne = _eff_row_ne(lead_pairs[0][0], lead_pairs[0][1])
+                if len(r1_ne) < 3:
+                    for _li, (_lrf, _lrv) in enumerate(lead_pairs[1:], 2):
+                        _ne = _eff_row_ne(_lrf, _lrv)
+                        if len(_ne) >= 3:
+                            _n_str = sum(
+                                1 for _ev in _ne
+                                if isinstance(_ev, str)
+                                and not _ev.strip().startswith("=")
+                                and not re.fullmatch(r"[-+]?\d+(?:\.\d+)?%?", _ev.strip())
+                            )
+                            if _n_str >= 2:
+                                header_row_idx = _li
+                                break
             for r_idx, (row_f, row_v) in enumerate(
-                itertools.zip_longest(
-                    ws_f.iter_rows(values_only=True),
-                    ws_v.iter_rows(values_only=True),
-                    fillvalue=(),
-                ),
+                itertools.chain(lead_pairs, pair_iter),
                 1,
             ):
                 if scanned_cells >= max_cells:
@@ -605,13 +653,13 @@ def audit_xlsx(path, label):
                     coord = f"{name}!R{r_idx}C{c_idx}"
                     eff = vv if vv is not None else vf
                     eff_non_empty = eff is not None and str(eff).strip() != ""
-                    if r_idx == 1:
+                    if r_idx == header_row_idx:
                         if eff_non_empty:
                             hdr_s = str(eff).strip()
                             if len(hdr_s) >= 2:
                                 header_map[c_idx] = hdr_s
                                 col_populated[c_idx] = 0
-                    else:
+                    elif r_idx > header_row_idx:
                         if eff_non_empty:
                             row_has_data = True
                             if c_idx in col_populated:
@@ -681,7 +729,7 @@ def audit_xlsx(path, label):
                                 info["error_cells"].append(f"{coord}={vf}")
                             else:
                                 text_parts.append(str(vf))
-                if r_idx >= 2 and row_has_data:
+                if r_idx > header_row_idx and row_has_data:
                     data_rows += 1
             sheet_data_rows[str(name).strip().lower()] = data_rows
             if not skip_item_sheet:
@@ -3760,6 +3808,28 @@ def parse_audit_output(stdout: str) -> dict[str, Any]:
   }
 
 
+ACTIONABLE_WARNING_CODES: frozenset[str] = frozenset({
+    "REGISTER_UNCITED_SOURCES_WARNING",
+    "REGISTER_LOW_COVERAGE_WARNING",
+    "REGISTER_GENERIC_SCOPE_WARNING",
+    "REGISTER_SINGLE_SOURCE_WARNING",
+    "REGISTER_NICKNAME_WARNING",
+    "REGISTER_POINTER_VALUE_WARNING",
+    "STUB_PDF_WARNING",
+    "PDF_NO_TEXT",
+    "NARRATIVE_JSON_ONLY_WARNING",
+    "STUB_BASIS_WARNING",
+    "IFC_MEP_DISCONNECTED_NETWORK_WARNING",
+    "IFC_MEP_ISOLATED_SEGMENT_WARNING",
+    "IFC_CORRIDOR_ROUND_CAP_OVERLAP",
+    "XLSX_BLANK_CALC_COLUMN_WARNING",
+    "XLSX_PARTIAL_ITEM_COVERAGE_WARNING",
+    "XLSX_EMPTY_TEMPLATE_SHEET_WARNING",
+    "UNRESOLVED_COMPETING_READING",
+    "STRAY_SCRATCH_FILE_WARNING",
+})
+
+
 def format_audit_summary(report: dict[str, Any]) -> str:
   """Formats an audit report into concise actionable feedback for the model."""
   status = "PASS" if report.get("ok") else "FAIL"
@@ -3778,9 +3848,23 @@ def format_audit_summary(report: dict[str, Any]) -> str:
       lines.append(f"  - [{d.get('code')}] {d.get('path')}: {d.get('message')}")
   warnings = report.get("warnings") or []
   if warnings:
-    lines.append("Warnings:")
-    for w in warnings[:15]:
-      lines.append(f"  - [{w.get('code')}] {w.get('path')}: {w.get('message')}")
+    actionable = [
+        w for w in warnings if str(w.get("code") or "") in ACTIONABLE_WARNING_CODES
+    ]
+    informational = [
+        w for w in warnings if str(w.get("code") or "") not in ACTIONABLE_WARNING_CODES
+    ]
+    if actionable:
+      lines.append(
+          "Actionable Audit Warnings (INSPECT BEFORE PASS — escalate to"
+          " [HARD_GATE_FAIL]/[EXPORT_DEFECT] if real):"
+      )
+      for w in actionable[:15]:
+        lines.append(f"  - [{w.get('code')}] {w.get('path')}: {w.get('message')}")
+    if informational:
+      lines.append("Warnings:")
+      for w in informational[:10]:
+        lines.append(f"  - [{w.get('code')}] {w.get('path')}: {w.get('message')}")
   return "\n".join(lines)
 
 

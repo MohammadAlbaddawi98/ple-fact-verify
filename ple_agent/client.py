@@ -259,6 +259,33 @@ def strip_images_from_messages(
   return replaced
 
 
+def normalize_message_roles(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+  """Merges consecutive `user` messages without mutating inputs (strict API alternation)."""
+  if not messages:
+    return []
+  out: list[dict[str, Any]] = []
+  for msg in messages:
+    if out and out[-1].get("role") == "user" and msg.get("role") == "user":
+      prev_c = out[-1].get("content")
+      cur_c = msg.get("content")
+      if isinstance(prev_c, str) and isinstance(cur_c, str):
+        merged_c: Any = "\n\n".join(s for s in (prev_c, cur_c) if s)
+      else:
+        blocks: list[Any] = []
+        for side in (prev_c, cur_c):
+          if isinstance(side, list):
+            blocks.extend(side)
+          elif isinstance(side, str) and side:
+            blocks.append({"type": "text", "text": side})
+          elif side is not None and side != "":
+            blocks.append({"type": "text", "text": str(side)})
+        merged_c = blocks
+      out[-1] = {**out[-1], "content": merged_c}
+    else:
+      out.append(msg)
+  return out
+
+
 def mark_claude_cache(
     messages: list[dict[str, Any]], is_claude: bool
 ) -> list[dict[str, Any]]:
@@ -304,7 +331,7 @@ def stream_error(error: Any) -> openai.OpenAIError:
 
 def response_input(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
   items: list[dict[str, Any]] = []
-  for m in messages:
+  for m in normalize_message_roles(messages):
     if m["role"] == "tool":
       items.append({
           "type": "function_call_output",
@@ -677,7 +704,9 @@ class ModelClient:
         return
       kwargs: dict[str, Any] = {
           "model": self.config.model_name,
-          "messages": mark_claude_cache(messages, self.config.is_claude),
+          "messages": mark_claude_cache(
+              normalize_message_roles(messages), self.config.is_claude
+          ),
           "stream": True,
           "stream_options": {"include_usage": True},
           **self._effort_kwargs(role),

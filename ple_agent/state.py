@@ -579,6 +579,7 @@ class WorkspaceState:
     self.active_experts: list[str] = []
     self.project_root: str = ""
     self.verifier_hard_defects: list[dict[str, Any]] = []
+    self.verifier_actionable_warnings: list[dict[str, Any]] = []
     self.connected_mcp_servers: list[str] = []
     self.queried_mcp_servers: set[str] = set()
 
@@ -587,9 +588,13 @@ class WorkspaceState:
 
   def reset_verifier_defects(self) -> None:
     self.verifier_hard_defects = []
+    self.verifier_actionable_warnings = []
 
   def update_verifier_defects(
-      self, report: dict[str, Any], audited_paths: list[str] | None = None
+      self,
+      report: dict[str, Any],
+      audited_paths: list[str] | None = None,
+      actionable_codes: frozenset[str] | set[str] | None = None,
   ) -> None:
     new_defects = [
         d for d in (report.get("hard_defects") or []) if isinstance(d, dict)
@@ -618,6 +623,21 @@ class WorkspaceState:
       if key not in seen:
         seen.add(key)
         self.verifier_hard_defects.append(dict(d))
+    if actionable_codes:
+      new_aw = [
+          w
+          for w in (report.get("warnings") or [])
+          if isinstance(w, dict) and str(w.get("code") or "") in actionable_codes
+      ]
+      seen_aw = {
+          (str(w.get("path") or ""), str(w.get("code") or ""))
+          for w in self.verifier_actionable_warnings
+      }
+      for w in new_aw:
+        wkey = (str(w.get("path") or ""), str(w.get("code") or ""))
+        if wkey not in seen_aw:
+          seen_aw.add(wkey)
+          self.verifier_actionable_warnings.append(dict(w))
 
   def mark_modified(self, path: str) -> None:
     if path and not is_scratch_path(path, self.scratch_dir) and path not in self.modified_paths:

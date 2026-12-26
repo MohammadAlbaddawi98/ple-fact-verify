@@ -699,6 +699,23 @@ class WorkflowRunner:
             + "\n\nVerifier-discovered hard audit defects:\n"
             + "\n".join(extra_ver_lines)
         )
+      base_warn_keys = {
+          (str(w.get("path") or ""), str(w.get("code") or ""))
+          for w in (audit_report.get("warnings") or [])
+          if isinstance(w, dict)
+      }
+      extra_ver_warns = [
+          f"- [{w.get('code')}] {w.get('path')}: {w.get('message')}"
+          for w in self.state.verifier_actionable_warnings
+          if isinstance(w, dict)
+          and (str(w.get("path") or ""), str(w.get("code") or "")) not in base_warn_keys
+      ]
+      if extra_ver_warns:
+        repair_audit_summary = (
+            repair_audit_summary
+            + "\n\nVerifier-discovered actionable audit warnings:\n"
+            + "\n".join(extra_ver_warns[:12])
+        )
 
       assessment = parse_verifier_verdict(verdict_text)
       await self.session.log(
@@ -1107,7 +1124,13 @@ class WorkflowRunner:
           return True
 
     cut = len(messages) - 6
-    while cut > 2 and messages[cut].get("role") == "tool":
+    while cut > 2 and (
+        messages[cut].get("role") == "tool"
+        or (
+            messages[cut].get("role") == "user"
+            and messages[cut - 1].get("role") == "tool"
+        )
+    ):
       cut -= 1
 
     short_forced = False
@@ -1125,7 +1148,13 @@ class WorkflowRunner:
       # Aggressive valid cut for short forced-overflow conversations: keep the
       # newest non-tool turn boundary and compact earlier turns messages[2:cut].
       cut = len(messages) - 1
-      while cut > 2 and messages[cut].get("role") == "tool":
+      while cut > 2 and (
+          messages[cut].get("role") == "tool"
+          or (
+              messages[cut].get("role") == "user"
+              and messages[cut - 1].get("role") == "tool"
+          )
+      ):
         cut -= 1
       short_forced = True
 

@@ -1428,6 +1428,40 @@ def _check_hvac_fire_cfd(params: dict[str, Any]) -> dict[str, Any]:
         "npsh_a", npsh_a, req_npsh, round_digits, margins, violations, warnings, "m"
     )
 
+  # Optional meteorological wind/bearing vector check ("FROM" deg CW from North -> downstream EN)
+  if params.get("wind_from_deg_cw_north") is not None:
+    from_deg = _to_float(params["wind_from_deg_cw_north"], "wind_from_deg_cw_north") % 360.0
+    to_deg = (from_deg + 180.0) % 360.0
+    to_rad = math.radians(to_deg)
+    exp_vx = math.sin(to_rad)
+    exp_vy = math.cos(to_rad)
+    metrics["wind_from_deg_cw_north"] = round(from_deg, 3)
+    metrics["flow_to_deg_cw_north"] = round(to_deg, 3)
+    metrics["expected_flow_unit_vec_en"] = [round(exp_vx, 5), round(exp_vy, 5)]
+    if params.get("wind_speed_m_s") is not None:
+      spd = _to_float(params["wind_speed_m_s"], "wind_speed_m_s")
+      metrics["expected_flow_vec_en_m_s"] = [round(spd * exp_vx, 4), round(spd * exp_vy, 4)]
+    rep_vec = params.get("reported_flow_vec")
+    if rep_vec is not None:
+      if not isinstance(rep_vec, (list, tuple)) or len(rep_vec) not in (2, 3):
+        raise ValueError("reported_flow_vec must be a 2- or 3-element numeric list [vx, vy(, vz)]")
+      rvx = _to_float(rep_vec[0], "reported_flow_vec[0]")
+      rvy = _to_float(rep_vec[1], "reported_flow_vec[1]")
+      hnorm = math.hypot(rvx, rvy)
+      if hnorm <= 1e-12:
+        violations.append("FLOW_VECTOR_ZERO:reported horizontal wind/flow vector has zero magnitude")
+      else:
+        ux, uy = rvx / hnorm, rvy / hnorm
+        dot = max(-1.0, min(1.0, ux * exp_vx + uy * exp_vy))
+        deg_err = math.degrees(math.acos(dot))
+        angle_tol = _to_float(params.get("angle_tol_deg", 2.0), "angle_tol_deg")
+        metrics["flow_vector_angle_err_deg"] = round(deg_err, 3)
+        if deg_err > angle_tol:
+          violations.append(
+              f"FLOW_VECTOR_MISMATCH:reported=[{rvx},{rvy}] expected_unit=[{exp_vx:.4f},{exp_vy:.4f}] "
+              f"angle_err={deg_err:.2f}deg (wind FROM {from_deg:.1f}deg CW-N blows TOWARD {to_deg:.1f}deg CW-N)"
+          )
+
   return _result(
       "hvac_fire_cfd",
       metrics=metrics,

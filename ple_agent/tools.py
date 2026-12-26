@@ -26,6 +26,14 @@ from ple_agent.config import Config
 from ple_agent.state import WorkspaceState
 
 
+def _rel_to_root(path: str, root: str) -> str:
+  if not root or not path:
+    return path
+  root_p = root.rstrip("/") + "/"
+  norm = path.replace("\\", "/")
+  return norm[len(root_p):] if norm.startswith(root_p) else path
+
+
 def _collapse_preflight_docs(paths: list[str], cap: int = 35) -> list[str]:
   """Collapses >=5 sibling files sharing a leading prefix into one summary line."""
   buckets: dict[tuple[str, str], list[str]] = {}
@@ -662,20 +670,52 @@ class ToolExecutor:
       self.state.archived_documents = [
           str(p) for p in (data.get("archived_documents") or []) if isinstance(p, str)
       ]
-      src_docs = _collapse_preflight_docs(self.state.source_documents, cap=35)
+      proot = self.state.project_root
+      rel_src_all = [_rel_to_root(p, proot) for p in self.state.source_documents]
+      rel_arch_all = [_rel_to_root(p, proot) for p in self.state.archived_documents]
+      src_docs = _collapse_preflight_docs(rel_src_all, cap=35)
+      src_hdr = (
+          f"Active Source Project Documents (relative to {proot}; scan ALL when building constraint registers/schedules/reviews):"
+          if proot
+          else "Active Source Project Documents (scan ALL when building constraint registers/schedules/reviews):"
+      )
       src_doc_section = (
-          "\n- Active Source Project Documents (scan ALL when building constraint registers/schedules/reviews):\n"
-          + "\n".join(f"  - {p}" for p in src_docs)
+          f"\n- {src_hdr}\n" + "\n".join(f"  - {p}" for p in src_docs)
           if src_docs
           else ""
       )
-      arch_docs = self.state.archived_documents[:12]
+      arch_docs = rel_arch_all[:12]
+      arch_hdr = (
+          f"Archived / Superseded Files (relative to {proot}; DO NOT cite as governing):"
+          if proot
+          else "Archived / Superseded Files (DO NOT cite as governing):"
+      )
       arch_doc_section = (
-          "\n- Archived / Superseded Files (DO NOT cite as governing):\n"
-          + "\n".join(f"  - {p}" for p in arch_docs)
+          f"\n- {arch_hdr}\n" + "\n".join(f"  - {p}" for p in arch_docs)
           if arch_docs
           else ""
       )
+      if src_doc_section or arch_doc_section:
+        listed_abs = {
+            p.replace("\\", "/")
+            for p in (self.state.source_documents + self.state.archived_documents)
+        }
+        disp_entries: list[str] = []
+        for e in entries[:60]:
+          es = str(e)
+          fpath_part = es.rsplit(" (", 1)[0].replace("\\", "/")
+          if fpath_part in listed_abs:
+            continue
+          disp_entries.append(_rel_to_root(es, proot) if proot else es)
+        entries_str = (
+            "\n".join(f"  {e}" for e in disp_entries)
+            or "  (see active/archived document lists above)"
+        )
+      elif proot:
+        entries_str = (
+            "\n".join(f"  {_rel_to_root(str(e), proot)}" for e in entries[:60])
+            or "  (empty)"
+        )
       summary = (
           f"Container Preflight Inventory (Python {data.get('python', '?')},"
           f" free_disk={data.get('free_disk_mb', '?')} MB):\n"
@@ -801,7 +841,9 @@ class ToolExecutor:
         template_schemas=self.state.template_schemas,
         source_documents=self.state.source_documents,
     )
-    res = await self.session.exec(cmd, timeout_sec=60)
+    left = self.session.time_left() if hasattr(self.session, "time_left") else None
+    audit_to = 120 if left is None else max(15, min(120, int(left - self.finish_margin_sec)))
+    res = await self.session.exec(cmd, timeout_sec=audit_to)
     parsed = audit.parse_audit_output(res.get("output") or "")
     await self._run_host_ifc_fallback(parsed)
     # Reconcile stale tentative Turn-1 checklist paths when real deliverables exist on disk.
@@ -842,7 +884,9 @@ class ToolExecutor:
     if competing_warnings:
       parsed.setdefault("warnings", []).extend(competing_warnings)
     if track_verifier:
-      self.state.update_verifier_defects(parsed, resolved)
+      self.state.update_verifier_defects(
+          parsed, resolved, actionable_codes=audit.ACTIONABLE_WARNING_CODES
+      )
     self.state.last_audit = parsed
     return parsed, audit.format_audit_summary(parsed)
 
