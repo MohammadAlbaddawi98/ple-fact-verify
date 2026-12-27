@@ -78,7 +78,7 @@ class Config:
     if "gpt-oss" in model_low:
       default_compact = 90000
     elif any(k in model_low for k in ("gemini-4", "gemini-3.8", "gemini-3")):
-      default_compact = 220000
+      default_compact = 780000
     elif "claude" in model_low:
       default_compact = 450000
     else:
