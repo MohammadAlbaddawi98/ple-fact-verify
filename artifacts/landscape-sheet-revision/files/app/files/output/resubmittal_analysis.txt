@@ -1,0 +1,25 @@
+Analysis of L-4 Street Tree Revision and 11/30 Resubmittal Commitment
+Date: 10/31/2026
+
+1. Current Status:
+   - Landscape Sheet L-2 currently shows 58 street trees across 4,160 LF of frontage.
+   - Comment L-4 from Clark County Public Works (10/09/2026) requires 1 tree per 20 LF, which totals 208 trees.
+   - There is a shortage of 150 trees.
+
+2. Feasibility of 11/30 Resubmittal:
+   - The 11/30/2026 resubmittal date is achievable, but requires immediate resolution of the following items.
+   - Internal target for revised sheets is 11/22/2026.
+
+3. Key Constraints and Risks:
+   - Dry Utility Conflicts: The Windmill Ln frontage (2,560 LF) contains a joint trench (JT-A) at a 6-foot southerly offset from the R/W, a storm drain (Line A) at a 10-foot offset, and several above-grade appurtenances (5 transformers, 4 telecom pedestals). 
+   - Each transformer (TX-1 to TX-5) requires a 10-foot radius working clearance.
+   - Placing 128 trees along this frontage (1 per 20 LF) while maintaining 5-foot separation from the joint trench and 10-foot clearance from transformers will be extremely difficult.
+   - Irrigation Demand: Increasing the street tree count from 58 to 208 will increase the annual irrigation demand by approximately 0.92 acre-feet/year (from 3.28 to 4.20 ac-ft/yr total). The capacity of the 1.5-inch POC meter at Parcel A needs to be verified, although it is likely sufficient.
+   - Turf Exemption: Per the legal memo from Adrienne Vogel (10/20/2026), we are maintaining the position that Phase 3 is exempt from the nonfunctional turf prohibition.
+   - TAB Process: Garrett Nokes has directed that we avoid any "material change" that would trigger a return to the Enterprise TAB. The tree count revision should be framed as a "clerical compliance correction" to avoid process delays.
+
+4. Prerequisites for Resubmittal:
+   - Ocotillo (Bea Cortland) must draft a revised L-2 sheet showing the 208 trees with specific offsets to avoid dry utility appurtenances.
+   - Sagebrush (Dry Utility Designer) must review the tree placement for clearance from the joint trench.
+   - Update the Irrigation Demand Worksheet.
+   - Finalize the response matrix citing the legal basis for the turf (L-2) and the compliance fix for the trees (L-4).
