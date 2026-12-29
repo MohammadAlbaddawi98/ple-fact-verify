@@ -707,10 +707,20 @@ class ToolExecutor:
         kind = "STRICT" if spec.get("strict") else "REF"
         parts = []
         hdr_cap_default = 6 if len(sheets) > 6 else 10
+        jtypes = sheets.get("_json_key_types") if isinstance(sheets.get("_json_key_types"), dict) else {}
         for sname, hdrs in list(sheets.items())[:16]:
+          if sname in ("_json_key_types", "_json_nested_dict_keys"):
+            continue
           if isinstance(hdrs, list) and hdrs:
             cap = 16 if sname == "_json_keys" else hdr_cap_default
-            parts.append(f"{sname}: [{', '.join(str(h) for h in hdrs[:cap])}]")
+            if sname == "_json_keys":
+              fmt_keys = [
+                  f"{h}({jtypes[str(h)]})" if str(h) in jtypes else str(h)
+                  for h in hdrs[:cap]
+              ]
+              parts.append(f"{sname}: [{', '.join(fmt_keys)}]")
+            else:
+              parts.append(f"{sname}: [{', '.join(str(h) for h in hdrs[:cap])}]")
         if parts:
           tmpl_lines.append(f"  - {bn} ({kind}) -> {'; '.join(parts)}")
       tmpl_section = (

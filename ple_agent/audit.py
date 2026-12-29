@@ -272,7 +272,24 @@ for _prio, tpath, bn_low, ext, is_strict in _tmpl_candidates:
             with open(tpath, "r", encoding="utf-8-sig", errors="replace") as fh:
                 obj = json.load(fh)
             if isinstance(obj, dict) and obj:
-                sheets["_json_keys"] = [str(k) for k in list(obj.keys())[:40]]
+                top_items = list(obj.items())[:40]
+                sheets["_json_keys"] = [str(k) for k, _ in top_items]
+                key_types = {
+                    str(k): ("dict" if isinstance(v, dict) else "list")
+                    for k, v in top_items
+                    if isinstance(v, (dict, list))
+                }
+                if key_types:
+                    sheets["_json_key_types"] = key_types
+                nested_obj_keys = [
+                    str(k)
+                    for k, v in top_items
+                    if isinstance(v, dict)
+                    and v
+                    and all(isinstance(cv, dict) for cv in list(v.values())[:5])
+                ]
+                if nested_obj_keys:
+                    sheets["_json_nested_dict_keys"] = nested_obj_keys
     except Exception:
         continue
     if sheets:
@@ -1286,6 +1303,38 @@ def audit_json(path, label):
                         "JSON_TEMPLATE_SCHEMA_MISMATCH",
                         f"JSON is missing required template top-level key(s): {missing_keys[:12]}",
                     )
+                key_types = contract["sheets"].get("_json_key_types")
+                if isinstance(key_types, dict):
+                    for tk, expected_t in key_types.items():
+                        if tk not in parsed or parsed[tk] is None:
+                            continue
+                        if expected_t == "dict" and not isinstance(parsed[tk], dict):
+                            add_defect(
+                                label,
+                                "JSON_TEMPLATE_TYPE_MISMATCH",
+                                f"Key '{tk}' must be a JSON object (dict) per template, got {type(parsed[tk]).__name__}",
+                            )
+                        elif expected_t == "list" and not isinstance(parsed[tk], list):
+                            add_defect(
+                                label,
+                                "JSON_TEMPLATE_TYPE_MISMATCH",
+                                f"Key '{tk}' must be a JSON array (list) per template, got {type(parsed[tk]).__name__}",
+                            )
+                nested_dict_keys = contract["sheets"].get("_json_nested_dict_keys")
+                if isinstance(nested_dict_keys, list):
+                    for nk in nested_dict_keys:
+                        if isinstance(parsed.get(nk), dict):
+                            bad_children = [
+                                str(ck)
+                                for ck, cv in list(parsed[nk].items())[:20]
+                                if not isinstance(cv, dict)
+                            ]
+                            if bad_children:
+                                add_defect(
+                                    label,
+                                    "JSON_TEMPLATE_TYPE_MISMATCH",
+                                    f"Key '{nk}' entries must be JSON objects (dict) per template; non-object entries: {bad_children[:6]}",
+                                )
         tmpl_hits = []
         _collect_json_template_placeholders(parsed, tmpl_hits)
         if tmpl_hits:

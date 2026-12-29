@@ -138,8 +138,9 @@ _VERIFIER_TIPS: dict[str, str] = {
         "& BOM via `engineering_check(electrical_feeder|cost_lcc_reconcile)`."
     ),
     "structural": (
-        "- Struct: verify sum F/M=0, V/L, chord, deflection, ASCE 7 combos & "
-        "DCR via `engineering_check(structural_equilibrium|load_combinations)`."
+        "- Struct: verify sum F/M=0, V/L, chord, deflection, ASCE 7 combos, DCR, "
+        "re-derive reported summary demands (incl. 0.6D/0.9D uplift counteraction) "
+        "& governing scenario IDs via `engineering_check(structural_equilibrium|load_combinations)`."
     ),
     "civil": (
         "- Civil: verify datum signs, GW, FS, settlement, weir, Manning, "
