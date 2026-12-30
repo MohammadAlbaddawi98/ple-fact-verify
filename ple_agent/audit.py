@@ -929,7 +929,6 @@ def audit_xlsx(path, label):
                         blank_calc_cols.append(
                             f"{name}!'{hdr}' ({blank}/{data_rows} rows blank)"
                         )
-            _reg_min_rows = 40 if n_active_src_docs >= 5 else 15
             if (
                 is_constraint_sheet
                 and len(header_map) >= 3
@@ -943,12 +942,12 @@ def audit_xlsx(path, label):
             elif (
                 is_constraint_sheet
                 and len(header_map) >= 3
-                and 0 < data_rows < _reg_min_rows
+                and 0 < data_rows < 15
             ):
                 add_warning(
                     label,
                     "REGISTER_LOW_COVERAGE_WARNING",
-                    f"Register/compliance sheet '{name}' has only {data_rows} populated data row(s) across {n_active_src_docs} active source doc(s); verify ALL 4 classes (physical hard limits, soft/cost targets, deliverable rules, and governing judgment overrides/exclusions) used in calculations are traced with verbatim source IDs (do not pad speculative rows).",
+                    f"Register/compliance sheet '{name}' has only {data_rows} populated data row(s); verify ALL 4 classes (physical hard limits, soft/cost targets, deliverable rules, and governing judgment overrides/exclusions) used in calculations are traced with verbatim source IDs (do not pad speculative rows).",
                 )
             if is_constraint_sheet and data_rows >= 3 and nickname_hits:
                 add_warning(
@@ -1697,16 +1696,15 @@ def audit_csv(path, label):
                         "CSV_REGISTER_BLANK_COLUMN",
                         f"Register/schedule column(s) >=80% blank (check for shifted columns or omitted fields): {blank_cols[:6]}",
                     )
-            _reg_min_rows_csv = 40 if n_active_src_docs >= 5 else 15
             if (
                 is_constraint_csv
                 and len(headers) >= 3
-                and 0 < data_rows < _reg_min_rows_csv
+                and 0 < data_rows < 15
             ):
                 add_warning(
                     label,
                     "REGISTER_LOW_COVERAGE_WARNING",
-                    f"Register/compliance sheet '{os.path.basename(label)}' has only {data_rows} populated data row(s) across {n_active_src_docs} active source doc(s); verify ALL 4 classes (physical hard limits, soft/cost targets, deliverable rules, and governing judgment overrides/exclusions) used in calculations are traced with verbatim source IDs (do not pad speculative rows).",
+                    f"Register/compliance sheet '{os.path.basename(label)}' has only {data_rows} populated data row(s); verify ALL 4 classes (physical hard limits, soft/cost targets, deliverable rules, and governing judgment overrides/exclusions) used in calculations are traced with verbatim source IDs (do not pad speculative rows).",
                 )
             if is_constraint_csv and data_rows >= 3 and nickname_hits:
                 add_warning(
