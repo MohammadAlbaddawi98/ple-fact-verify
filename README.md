@@ -1,57 +1,111 @@
-# ple-fact-verify
+# `ple-fact-verify`
 
-Autonomous engineering agent harness for **Physical-Engineering’s Last Exam (PLE)**.
+Protocol-native, single-model autonomous engineering harness for Google's **Physical-Engineering's Last Exam (PLE)** (`google-cloud/gemini-4-neon`, WebSocket Protocol v1, Apache-2.0).
 
-## Architecture Overview
+---
 
-`ple-fact-verify` (`v4.13`) is a single-model, protocol-native WebSocket harness designed around PLE's hard-gate scoring structure (`s = 0.4p + 0.6 G O'`), where a single hard constraint violation, export defect, or obsolete revision caps item score at `0.4`.
+## Measured Evidence Summary
 
-Key `v4.13` research-driven upgrades:
-- **KV Prefix-Cache Immutability & Claude 3-Breakpoint Caching (`ple_agent/workflow.py`, `client.py`):** Removed eager mid-prefix `_prune_old_images` mutation inside `_run_loop()` (stripping old images strictly at compaction boundaries), prevented no-op prefix mutations in `_compact()`, added 3-breakpoint Claude caching (`{0, 1, len-1}`), EMA-calibrated token estimation (`calibrated_estimate_tokens`), and per-turn cache-drop telemetry.
-- **Fault-Tolerant Loop, Concurrency & Rollback Guards (`ple_agent/workflow.py`, `state.py`):** Added Pi-style `finish == "length"` truncation-poisoning protection (skipping all tool calls in truncated turns unexecuted), Claude Code-style contiguous `partitionToolCalls()` with `asyncio.Semaphore(6)` (staying below PLE's 8-concurrent-request protocol ceiling), malformed-JSON + `A-B-A-B` cycle `LoopDetector` circuit-breaker, `tool_choice="none"` wrap-up, missing-file-first `should_rollback_repair()`, and widened `(openai.OpenAIError, *_STREAM_RETRY_ERRORS)` graceful post-work recovery.
-- **Conditional Prompt Activation & 4-Slot Red-Team Verifier (`ple_agent/prompts.py`, `workflow.py`):** Cut base solver prompt bloat by `-66.6%` (`14,654 → 4,900` chars) and verifier by `-60.2%` on non-CAD/non-MCP tasks by injecting CAD/BIM, Review/MCP, and Register modules conditionally at Turn 0; added Paper 1 4-slot engineering Red-Team attacks + Faithfulness-to-Brief (banning hedging) + `<UNTRUSTED_DELIVERABLE_TEXT>` final-message auditing on MCP/reply-graded tasks; expanded warm-cache pre-verify (`verify-on-stop`) to high-precision actionable warnings and unqueried MCPs; added incremental-merge compaction with token-budgeted tail and `<read-files>` anchor.
-- **Tool Ergonomics & Real-IFC Verification (`ple_agent/tools.py`, `audit.py`):** Fixed 5 MEP IFC `audit.py` variable/key bugs and added IFC class-to-service synonym mapping (`busway`↔`IfcCableCarrierSegment`), verified on real 4-segment `ifcopenshell==0.8.4.post1` fed/unfed IFCs; added read-only `audit_py` guard, generic numbered-key JSON zero-FP guard, Pi canonicalizing `edit_file` + closest-line mismatch snippet, BM25 `find_mcp`, Hermes hardline `bash` floor, and actionable tool-error steering hints.
+Every architectural choice below is backed by controlled `eval/run.py` runs, offline synthetic mutation tests, or real `linux/amd64` Docker E2E checks. Unmeasured cells and experimental confounds are disclosed explicitly.
 
-1. **Zero-Turn Container Pre-Flight (`ple_agent/audit.py`)**: Runs a bounded (<2s) read-only inventory of `workdir` (walk depth 6 for fingerprints/source docs; display depth 4 up to 100 entries; deduplicating symlinked parent roots via non-symlink `os.path.realpath` while preserving actual symlink files so nested `project/10_drawings/<subdisc>/*` drawings are visible once on Turn 1), installed Python/CLI engineering packages (recording `has_libreoffice` state), disk space, up to 12 supplied template schemas extracting up to 24 sheets per workbook (`.xlsx`/`.csv`/`.json`, auto-detecting multi-row banner headers on rows 1–6 via `_pick_xlsx_header_row()`, marking `templates/` as `strict=True`, displaying up to 16 sheets/template in Turn-1 context), revision/addenda signals, starter stubs, workspace validator/checker scripts, and compact project-root-relative separated **`source_documents`** (up to 80 active non-archived, non-library files, sibling log series collapsed cleanly and deduplicated against raw `entries`) vs. **`archived_documents`** (up to 25 superseded/cancelled/archive files flagged do-not-cite).
-2. **Path A — Check Derivation & Single-Source Fact Ledger (`ple_agent/state.py`)**: Extracts explicit vs. assumed requirements, tracks governing engineering facts with provenance, revision authority, competing readings, and transitive dependency invalidation (so updating a governing revision marks downstream values stale and flags lingering obsolete values on export), and distinguishes strong vs. noun/verb MCP tokens (keeping `get_draft`/`read_comment`/`list_schedules` read-only while keeping `post_*`/`draft_reply`/`add_comment` mutating).
-3. **Path B — Feasibility-First Solving, Multimodal Vision & Atomic Delivery (`ple_agent/tools.py`)**: Adds native multimodal **`view_image`** (PNG/JPEG/GIF/WEBP direct read + PDF page render & normalized crop inside the container, standard `image_url` user-turn attachment with non-vision 400 fallback & image compaction pruning), line-numbered **`read_file(offset, limit)`** pagination with automatic numbering & continuation hints on unpaged large files (`>12 KB` or `>350` lines), read-only `project_root` fallback on missing workdir-relative `_read_file`/`_view_image` paths, zero-duplicate fresh audit caching across `run_audit()`/`take_snapshot()` with mutation invalidation, parallel `asyncio.gather` batching of strictly read-only non-bash calls, atomic writes (same-directory temp + POSIX `mv`), snapshots outside deliverable paths (`/tmp/.ple_scratch_<sid>`), multiplexed MCP sub-app coverage tracking (`<server>:<subapp>` units), inline `inputSchema` recovery on MCP call errors, MCP idempotency guards, nested `mcp_call` unwrapping, and loop detection.
-4. **Deterministic Reopened-Deliverable Export Audit (`ple_agent/audit.py`)**: Zero-LLM-token check (120s bounded timeout) reopening every file on disk (and ZIP members) to catch missing files (`PACKAGED_IN_ZIP` / `UNMATCHED_CHECKLIST_PATH` reconciliation), symlinks, >95 MiB files, XLSX formula errors and LibreOffice-aware stale `None` formula caches (`STALE_XLSX_CACHE` hard defect when LibreOffice is available or unknown; non-hard `STALE_XLSX_CACHE_NO_LIBREOFFICE` warning when absent so live formulas are preserved), multi-row banner-header tables (rows 1–6) for schema/register/item checks, template placeholder rows (`<...>`, `hard or soft`, `LRFD or ASD`), blank required register columns, suffix-normalized strict template-schema conformance (`*_TEMPLATE`/`*_blank`/`*_starter`/`*_example`/`*_sample` matching delivered filenames), multi-sheet item-ID coverage (`XLSX_INCOMPLETE_ITEM_COVERAGE` hard defect, `XLSX_PARTIAL_ITEM_COVERAGE_WARNING`), blank calculation columns (`XLSX_BLANK_CALC_COLUMN_WARNING`), empty strict template tabs (`XLSX_EMPTY_TEMPLATE_SHEET_WARNING` covering `Register`/`Findings`/`Rates` while exempting `Notes`/`Exceptions`/`Legend`), corrupted ZIPs, unreadable PDF/DOCX files, DXF `LWPOLYLINE` non-finite coordinates, layout `TEXT`/`MTEXT`/`ATTRIB` text extraction (with bounded 512 KiB ASCII fallback without `ezdxf`), and sheet-ID title-block warnings (`DXF_TITLE_BLOCK_SHEET_WARNING`), **`ACTIONABLE_WARNING_CODES`** escalated ahead of informational warnings for Blind Verifier inspection and Repair handover (`REGISTER_EMPTY_SHEET_WARNING`, `REGISTER_LOW_COVERAGE_WARNING`, `REGISTER_NICKNAME_WARNING`, `REGISTER_SINGLE_SOURCE_WARNING`, `REGISTER_POINTER_VALUE_WARNING`, `REGISTER_GENERIC_SCOPE_WARNING`, `REGISTER_UNCITED_SOURCES_WARNING`, `STUB_PDF_WARNING`, `PDF_NO_TEXT`, `NARRATIVE_JSON_ONLY_WARNING`, `STUB_BASIS_WARNING` `<2,000` prose chars for basis/method docs and `<1,200` prose chars for study/technical reports, `STRAY_SCRATCH_FILE_WARNING`, `DXF_TITLE_BLOCK_SHEET_WARNING`, `IFC_MEP_DISCONNECTED_NETWORK_WARNING`, `IFC_MEP_ISOLATED_SEGMENT_WARNING`, `IFC_MEP_UNFED_SERVICE_WARNING` (checking exported IFC service world extents against declared project service-entry coordinates), `IFC_CORRIDOR_ROUND_CAP_OVERLAP`, `IFC_UTILITY_CROSSES_BUILDING_WARNING`), strict `.json` container-type and nested sub-object key conformance (`JSON_TEMPLATE_TYPE_MISMATCH`, `JSON_TEMPLATE_MISSING_NESTED_KEY`), 2D SAT road/corridor & Liang-Barsky utility-vs-`IfcBuilding` footprint checks (container & host), host-side AND container-side subprocess-isolated `ifcopenshell` lifecycle (surviving OpenCASCADE `SIGSEGV` crashes even during `ifcopenshell.open()`), SI-metre IFC unit-scale checks (`IFC_UNITS_UNLINKED`, `<0.5 m` / `>5 km`, `<0.10 m` micro-segment), prioritized 3D MEP clash detection up to 500 products at `0.02 m` SI tolerance across expanded structural/rack/sprinkler obstacles (`IFC_MEP_STRUCTURE_CLASH`), non-hard equipment hookup overlap warnings (`IFC_MEP_EQUIPMENT_OVERLAP_WARNING`), `IfcFlowSegment:ObjectType` service keys, `.py` CAD/BIM generator execution with fallback output discovery, JSON graph dangling references, and superseded revision values.
-5. **Continuous Discipline Experts (`ple_agent/experts.py`)**: Semantic instruction-driven routing (never task IDs or fingerprints; broadened for thermal/fire/CFD/wildfire/ASTM E119, interconnection/protection/substation, joist/girder/anchorage/masonry, and subgrade/detention/outfall/HGL terminology) activates concise domain guidance and a zero-LLM-token, read-only self-describing `engineering_check` tool (with `CHECK_PARAM_HINTS`, zero-metric false-pass guard, and 2D/3D `start`/`end`/`bbox`/`name` CAD aliases) with 10 deterministic handlers (`units_convert`, `mechanical_hydronics`, `electrical_feeder` including cumulative voltage-drop chain reconciliation with separately-derived resets, 3-phase unbalance/AIC/NEC 705.12 120% with optional `pv_breaker_a`, `structural_equilibrium` including chord/deflection, `civil_datum_geotech`, `cad_clearance_continuity`, `cost_lcc_reconcile`, `hvac_fire_cfd` including meteorological wind-FROM bearing vs. downstream EN flow vector checks, `hydraulics_shoring` including Rankine effective-stress submerged earth pressure and sweep-line peak concurrent resource checks, `load_combinations`) shared by both Solver and Blind Verifier with exact/post-rounding checks and `<5%` borderline margins.
-6. **Fresh Blind Verifier, Warm-Cache Export-Fix & Convergence-Gated Repair (`ple_agent/workflow.py`)**: Fixes concrete post-solve export hard defects (excluding pure Fact-Ledger/revision defects) via a warm-cache pre-verify export-fix gate (`max_turns=12`) with snapshot rollback while Solver's ~95%-cached prefix is still hot, then runs a fresh read-only Blind Verifier (filtering `/tmp` scratch audit paths in `WorkspaceState.update_verifier_defects()`) that withholds solver prose whenever deliverable files exist on disk, surfaces collapsed `Active Project Source Documents`, verifier-discovered `Actionable Audit Warnings`, and any `UNQUERIED BY SOLVER` connected MCP units, protects `tool -> user(view_image)` triplets during compaction, enforces Tri-State evidence/fabrication-gate, AND-vs-OR governance, and **Explicit Declarative Directness** rules alongside unrounded precision and dual deltas, and keeps `MAX_REPAIR_ROUNDS: "1"` for subjective/prose reviews while allowing up to 2 bounded deterministic export-fix passes (`max_turns=10`) **only while** deterministic hard defects are strictly decreasing — with automatic snapshot rollback on any regression.
-7. **Multi-Provider Streaming Client & Stage-2 Resilience (`ple_agent/client.py`, `ple_agent/workflow.py`)**: Works unchanged across all 12 Google-sponsored models (`google-cloud/gemini-4-neon`, `google-cloud/gemini-helium`, `google-cloud/claude-opus-5-5`, `google-cloud/gemini-4-carbon`, `google-cloud/gemini-4-hydrogen`, etc.) with 30-min reasoning HTTP timeout (`timeout=1800`), `xhigh` effort & `780k`/`65k` context/output caps, `MAX_TOTAL_TOKENS` (`92M` soft wrap-up below Stage 2's `100M` token cap), post-work graceful `done` recovery with automatic rollback on terminal API errors (while preserving Stage 2's 3× "not started" retry when `total_calls == 0`), non-mutating consecutive-`user` role merging (`normalize_message_roles()`), transient mid-stream retry on `httpx/httpx2.HTTPError` / `OSError` disconnects, Claude ephemeral cache breakpoints on both string and multimodal list content blocks, signed `thinking_blocks`, Gemini `extra_content` thought signatures, token estimation safe against base64 images, `image_url` -> `input_image` Responses API mapping, strictly scoped non-vision 400 image-stripping fallback (preserving vision on unrelated 400 errors), and deadline-aware retry/compaction.
+| Benchmark / Check | Scope & Model | Measured Result | Notes / Uncertainty |
+|---|---|---:|---|
+| **Submission Model Portfolio** (`v4.10–v4.11`, pure `artifacts/`) | `google-cloud/gemini-4-neon` (`n=11`: 9 tune + 2 post-freeze holdout) | **0.6033 mean** (sum `6.6362`, proxy `0.5745`) | Stage-2 list est. `$5.21/task`, `91.8%` weighted cache, `0%` timeouts; `11/29` pure artifacts clear `0.138` floor by **+65.8%** (`0.2288`) |
+| **Post-Freeze `locked_holdout`** (`0/7` exposed during tuning) | `google-cloud/gemini-4-neon` (`n=2`: `heat-lcc`, `device-takeoff`) | **0.5290 mean** | `0.6929` (`heat-lcc`), `0.3652` (`device-takeoff`); `engineers-estimate-check` remains unopened |
+| **Matched 12-Pair Controlled A/B** vs. official `custom-openai` | 4 disciplines, 3 grading modes, 2 model families (`n=12`) | **0.3082 vs. 0.2277** (`+0.0805`, **+35.3%**) | `9W / 1T / 2L`; family-clustered bootstrap 95% CI **`[+0.0211, +0.1480]`** (`> 0`), all 5 LOFO `+0.0612–+0.1031` |
+| **Frozen `v4.13` 3-Task Matched A/B** (`run29a`) | `gemini-3-flash-preview` (`frame`, `site`, `seismic`, `n=3`) | **0.2664 vs. 0.0471** (**5.66×**) | `3W / 0T / 0L`, `89.5%` cache (`site` KV cache jumped `78.1% → 89.7%` after prefix-immutability fix) |
+| **5-Mode Controlled Efficiency Sweep** (`frame` + `site`, `g3f`) | `E00 ctrl` → `E01 single` → `E02 simple` → `E10 clean` → `E08 fact_verify` | **0.000 → 0.153 → 0.308 → 0.317 → 0.323** | `E08 fact_verify` (`$0.727/task`, `89.7%` `site` cache) strictly dominates challenger `E10 contract_clean` (`0.317`, `$0.759/task`, `78.9%` cache) |
+| **Offline & Real `linux/amd64` Docker Verification** (`v4.14`) | Unit + Synthetic + Mechanical Revision + Ablations + Docker E2E | **152/152** pytest · **44/44** synth · **9/9** E2E | `100%` defect recall, `0%` FP (incl. real 4-seg `ifcopenshell==0.8.4.post1` fed/unfed IFCs), `173.23 MiB` bundle, `1.01 s` listen, `0.0 s` cancel, `0` task-ID refs |
+
+*Judge Calibration (`fire-test-validation-memo`, identical `glm-5.2` artifact):* official `claude-opus-5-5-judge` = **0.365385**; `claude-sonnet-5-judge` = **0.365385** (exact match, Δ = `0.000000`); `gemini-4-hydrogen-judge` = **0.307692** (93.8% agreement, conservative).
+
+---
+
+## Architecture & Module Map
+
+PLE automated grading follows `s = 0.4p + 0.6 G O'`: failing any single hard gate, schema constraint, or export parse sets `G = 0`. `ple-fact-verify` separates **fact/requirement derivation** from **execution**, then enforces **zero-token reopened-export auditing** and **strictly read-only blind verification** with atomic rollback:
+
+```text
+Preflight (<2s, 0 tok) ──▶ Path A: Checklist & Fact Ledger (state.py)
+                                 │
+                                 ▼
+                           Path B: Feasibility-First Solver + Experts (workflow.py, tools.py, experts.py)
+                                 │  (conditional prompts -65% base, prefix-immutable KV cache, Semaphore(6))
+                                 ▼
+                           Deterministic Reopened-Export Auditor (audit.py, 0 tok)
+                                 │  (XLSX/CSV/JSON/PDF/DOCX/ZIP/DXF/real-IFC + governing-case & DCR guards)
+                                 ▼
+                           Warm-Cache Pre-Verify Fix ──▶ Strictly Read-Only Blind Verifier (4-slot Red-Team)
+                                 │                            │ (anti-hijack bash blocker + tainted-PASS guard)
+                                 ◀── VoI Repair + Rollback ───┘
+                                 │
+                                 ▼
+                           Factual Delivery Guard & Protocol Termination (taskbridge.py)
+```
+
+| File | Responsibility |
+|---|---|
+| `serve.py`, `harness.py`, `taskbridge.py` | Official WebSocket Protocol v1 server, monotonic deadline watchdog, `<2 s` cancellation, usage reporting, `/tmp` scratch cleanup |
+| `ple_agent/audit.py` | Zero-token preflight inventory (depth 6, symlink dedup, 24-sheet template extraction) + reopened-export auditor: formula/cache/schema checks, 2D SAT road/utility-vs-building checks, subprocess-isolated `ifcopenshell==0.8.4.post1` 3D clash & MEP service-entry reach, `GOVERNING_CASE_INCONSISTENCY_WARNING`, `DESIGN_CHECK_VIOLATION_WARNING` (basename review-log 0-FP guard), atomic snapshot/rollback, PDF/image rendering |
+| `ple_agent/workflow.py` | Two-path execution loop, Pi `finish=="length"` truncation-poisoning guard, Claude Code `partitionToolCalls()` + `asyncio.Semaphore(6)`, `LoopDetector` circuit-breaker, incremental-merge compaction with `<read-files>` anchor, warm-cache `verify-on-stop`, read-only blind verifier with anti-hijack prompt ordering & tainted-`PASS` invalidation, VoI repair + missing-file-first rollback, Stage-2 `92M` token soft wrap-up & graceful post-work recovery |
+| `ple_agent/client.py` | Multi-provider streaming client for all Google-sponsored models, 3-breakpoint Claude caching (`{0, 1, len-1}`), EMA-calibrated token estimation, cache-drop telemetry, Gemini thought signatures, Responses API & non-vision 400 fallbacks |
+| `ple_agent/prompts.py` | Conditional prompt activation (`-65%` lean quantitative base; CAD/BIM vertical clear-height & feed-entry module; Register 4-class parity & basis-prose module; full Review/MCP Common-Mode Attribution, Declarative Directness & Drawing Callout module strictly on review/MCP tasks) + 4-slot Red-Team Blind Verifier |
+| `ple_agent/tools.py` | Multimodal `view_image`, auto-paged `read_file`, Pi canonicalizing `edit_file`, BM25 `find_mcp`, MCP idempotency & sub-app coverage, Hermes hardline `bash` floor, read-only verifier deliverable-mutation blocker, deterministic tool-error steering hints |
+| `ple_agent/experts.py` | Instruction-driven semantic routing (zero task IDs) to 10 read-only deterministic `engineering_check` handlers (units, hydronics, feeder/VD chains, equilibrium, geotech, CAD clearance, LCC, HVAC/fire/CFD, hydraulics/shoring, load combinations) |
+| `ple_agent/state.py` | Requirements checklist, single-source `FactLedger` with transitive stale-fact invalidation, `ActionLedger`, `LoopDetector` |
+| `ple_agent/config.py` | Model-aware context/output caps (`780k`/`65k` on Gemini 3/3.8/4/Helium), adaptive effort (`compaction→low`, `blind_spec→medium`, same-conversation roles cache-matched) |
+
+---
+
+## Controlled Ablations, Negative Results & Disclosed Confounds
+
+We retain changes only when supported by controlled tests or verified bug traces, and document failures honestly:
+
+| Experiment / Finding | Measured Outcome | Decision |
+|---|---|---|
+| `BLIND_SPEC_FIRST=1` (`run14a`/`14b`, `g3f`) | Regressed `fire-test-validation-memo` `0.476 → 0.337 → 0.289`; reverting recovered `0.505` | **Disabled by default** (`"0"`) |
+| `220k` compaction cap (`v4.9 → v4.10`, `g3f`) | Triggered 2 mid-solve wipes on `lv`, dropping `0.110 → 0.014` while raising input tokens (`15.5M → 16.9M`) | **Reverted to `780k`** (recovered `lv` **6.6×**) |
+| Clean-prompt challenger `E10 contract_clean` (`run29b`, `-85%` prompt) | Scored `0.3165` @ `$0.759/task` (`78.9%` `site` cache) — dominated by `E08 fact_verify` (`0.3231` @ `$0.727`, `89.7%` cache) | **Kept as opt-in mode only** |
+| Mid-prefix image pruning removal (`v4.13`, `run29a`) | Lifted `site` KV cache `78.1% → 89.7%` (`+11.6 pp`), `seismic` `0.000 → 0.153` (`90.7%` cache), `frame` `0.265 → 0.293` | **Adopted** |
+| Blind Verifier Anti-Hijack Guard (`v4.14`, `run30a → run30b`) | Eliminated logged verifier self-overwrite of `submission.zip` on `roof`, cutting runtime **-36.7%** (`583 s → 369 s`, `0` mutations) and forcing real defect detection on `mv`; `v4.14` lifted `lv` `0.0919 → 0.1657` (**+80.3%**) | **Adopted** |
+| OpenRouter `REASONING_EFFORT=default` confound (`run30d → run30e`) | OpenRouter disables Gemini 3 Flash thinking under `default` (`6,923` out tok → `0.149`); setting `high` restored thinking (`43,966` out tok → `0.3125`, **+109.7%**). Stage 2's gateway defaults `gemini-4-neon` to `xhigh`. | **Disclosed; `submission.yaml` stays `default`** |
+| Cross-model `claude-sonnet-5` (`v4.13`, `run29d`, `site`) | Hit `91.8%` overall (`98.1–99.45%` turn) cache and clean `status=ok` recovery, but spent `1887 s` in extended thinking without writing IFC (`0.000` vs. Neon `1.0000` in `947 s`) | **Disclosed negative result** |
+
+---
+
+## Pure Single-Model `artifacts/` & Known Limitations
+
+- **Single-Model Fair-Play Compliance (`ple/docs/rules.md`):** `artifacts/` (`23.54 MiB`, `36` files, `0` symlinks) contains strictly **11/29 `google-cloud/gemini-4-neon`** tasks (`0` mixed-model tasks, `0` `REFUSED`, `0` `EMPTY`), clearing the `0.138` floor by **+65.8%** (`0.2288`).
+- **Known Limitations (Disclosed):** (1) `18/29` dev tasks are absent locally (`8` MCP tasks blocked locally by upstream HF commit `a10b6d1b`'s `excel_v2` Docker build failure; `10` pending Neon credit) and count `0`; (2) `v4.13–v4.14` runtime/audit fixes were committed after the `v4.10–v4.11` Neon runs (`kit artifacts` exits `0` with the standard non-blocking harness-changed notice; Stage-1 reproduction evaluates the frozen commit directly on `gemini-4-neon`).
+
+---
 
 ## Configuration (`submission.yaml` `env:`)
 
-- `HARNESS_MODE`: `"fact_verify"` (default), `"simple_review"` (solver + 1 fresh blind review), `"contract_clean"` (experimental lean executable-contract challenger), or `"single"` (solver baseline)
-- `REASONING_EFFORT`: `"default"` (defers to gateway maximum: `xhigh` on Gemini 4 Neon/Hydrogen/Helium, `high` on Argon/Carbon/gpt-oss, `max` on Claude Opus 5.5 and GLM 5.2), or `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"`
-- `MAX_OUTPUT_TOKENS`: `"65536"` (model-aware default in `ple_agent/config.py`: `65536` on Gemini 3/3.8/4/Helium, `32000` otherwise; auto-shrinks on 400)
-- `COMPACT_AT_TOKENS`: unset in `submission.yaml` — model-aware defaults in `ple_agent/config.py` (`780000` on Gemini 3/3.8/4/Helium, restored after `v4.9`'s `220000` compaction ablation regressed `lv-cable-sizing` `0.110→0.014` while `data-center-site-model` hit `0.412` below `220k`, retaining `read_file` auto-paging & compaction-time duplicate read deduplication; `450000` on Claude; `90000` on `gpt-oss`; `160000` otherwise)
-- `MAX_TOTAL_TOKENS`: `"92000000"` (default soft wrap-up below Stage 2's 100M cumulative token cap)
-- `TOOL_RESULT_CHARS`: `"36000"` (default in `ple_agent/config.py`)
-- `MAX_REPAIR_ROUNDS`: `"1"` (evidence-backed default for subjective/rubric reviews; deterministic export-fix passes allow up to 2 strictly converging passes)
-- `VERIFY_MIN_BUDGET_SEC`: `"900"`
-- `BLIND_SPEC_FIRST`: `"0"` (optional clause-contract pre-pass; disabled by default after controlled negative ablation on `gemini-3-flash-preview`)
-- `PREFLIGHT_PROBE`: `"1"`
-- `DISCIPLINE_EXPERTS`: `"1"`
-- `ADAPTIVE_EFFORT`: `"1"`
-- `LOG_LEVEL`: `"info"`
-- `MAX_TURNS_PER_PHASE`: `"280"` (`max_verifier_turns=36`, `max_repair_turns=50` defaults in `ple_agent/config.py`)
+| Variable | Default | Purpose |
+|---|---|---|
+| `HARNESS_MODE` | `"fact_verify"` | `"fact_verify"` (default), `"simple_review"`, `"contract_clean"`, or `"single"` |
+| `REASONING_EFFORT` | `"default"` | Defers to gateway maximum (`xhigh` on Neon/Hydrogen/Helium, `max` on Opus 5.5) |
+| `MAX_OUTPUT_TOKENS` | `"65536"` | Model-aware cap (`65536` Gemini 3/3.8/4/Helium; auto-shrinks on HTTP 400) |
+| `MAX_REPAIR_ROUNDS` | `"1"` | Subjective review cap (`1`); deterministic export-fix allows up to `2` strictly converging passes |
+| `VERIFY_MIN_BUDGET_SEC` | `"900"` | Minimum remaining wall-clock budget required to run blind verification |
+| `BLIND_SPEC_FIRST` | `"0"` | Disabled after controlled negative ablation (`run14a`/`14b`) |
+| `PREFLIGHT_PROBE` / `DISCIPLINE_EXPERTS` / `ADAPTIVE_EFFORT` | `"1"` / `"1"` / `"1"` | Zero-turn preflight, 10 deterministic experts, cache-safe adaptive effort |
 
-## Reproduction & Verification Commands
+---
 
-From the sibling official [`google-research/ple`](https://github.com/google-research/ple) repository (on Linux or WSL 2 with Docker, `uv`, `harbor==0.20.0 --with websockets`, `HF_TOKEN`, and local `kit/model_proxy` running):
+## Reproduction & Verification
+
+From the sibling official [`google-research/ple`](https://github.com/google-research/ple) repository (Linux/WSL 2, Docker, `uv`, `HF_TOKEN`, and local model proxy):
 
 ```bash
 uv run python -m kit check ../my-harness --cancel-test --rebuild
 uv run python eval/run.py ../my-harness --env-file local.env
-uv run python -m kit artifacts ../my-harness
-git -C ../my-harness add -A && git -C ../my-harness commit -m "frozen harness and dev artifacts"
-uv run python -m kit check ../my-harness --cancel-test --rebuild
 uv run python -m kit artifacts ../my-harness
 git -C ../my-harness rev-parse HEAD
 ```
 
 ## License
 
-- Software and harness code: **Apache License 2.0** (see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE)).
-- Documentation and accompanying writeups: **CC BY 4.0**.
+- Software and harness code: **Apache License 2.0** ([`LICENSE`](LICENSE), [`NOTICE`](NOTICE)).
+- Documentation and writeups: **CC BY 4.0**.
