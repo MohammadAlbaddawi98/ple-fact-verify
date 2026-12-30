@@ -547,28 +547,52 @@ class ActionLedger:
 
 
 class LoopDetector:
-  """Detects no-progress repetitive tool calls and failing command loops."""
+  """Detects no-progress repetitive calls, A-B-A-B failure cycles, and malformed-JSON loops."""
 
   def __init__(self, repeat_limit: int = 4) -> None:
     self.repeat_limit = max(2, repeat_limit)
     self._recent: collections.deque[tuple[str, bool]] = collections.deque(
-        maxlen=12
+        maxlen=16
     )
+    self.consecutive_failures: int = 0
+
+  @property
+  def hard_stop_limit(self) -> int:
+    return max(8, self.repeat_limit * 2)
 
   def observe(self, tool_name: str, args: dict[str, Any], failed: bool) -> str | None:
     sig_raw = json.dumps(
         {"tool": tool_name, "args": args}, sort_keys=True, ensure_ascii=False
     )
     sig = hashlib.sha256(sig_raw.encode("utf-8", "replace")).hexdigest()[:12]
-    self._recent.append((f"{tool_name}:{sig}", failed))
+    key = f"{tool_name}:{sig}"
+    self._recent.append((key, failed))
+    if failed:
+      self.consecutive_failures += 1
+    else:
+      self.consecutive_failures = 0
 
-    same_count = sum(1 for item, _ in self._recent if item == f"{tool_name}:{sig}")
+    same_count = sum(1 for item, _ in self._recent if item == key)
     if same_count >= self.repeat_limit:
       return (
           f"[LOOP GUARD] Tool call `{tool_name}` with identical arguments has"
           f" repeated {same_count} times recently. Stop repeating this call,"
           " inspect the root cause differently, or move to the next step."
       )
+    # OpenHands Scenario 4 (Paper 2 §6.2): detect alternating A-B-A-B failure cycles.
+    if len(self._recent) >= 4:
+      last4 = list(self._recent)[-4:]
+      if (
+          all(f for _, f in last4)
+          and last4[0][0] == last4[2][0]
+          and last4[1][0] == last4[3][0]
+          and last4[0][0] != last4[1][0]
+      ):
+        return (
+            "[LOOP GUARD] Detected alternating A-B-A-B failing tool cycle."
+            " Pause, inspect the underlying error/file state differently, and"
+            " change approach instead of oscillating."
+        )
     recent_tail = list(self._recent)[-self.repeat_limit :]
     if len(recent_tail) == self.repeat_limit and all(f for _, f in recent_tail):
       return (
@@ -577,6 +601,18 @@ class LoopDetector:
           " strategy before issuing another command."
       )
     return None
+
+  def observe_parse_error(self, tool_name: str, error_text: str) -> str | None:
+    """Tracks malformed tool-call JSON errors so broken syntax cannot loop indefinitely."""
+    return self.observe(
+        tool_name or "_parse_error",
+        {"_parse_error": (error_text or "")[:160]},
+        failed=True,
+    )
+
+  def is_hard_stuck(self) -> bool:
+    """Returns True when consecutive failing/looping calls exceed the hard circuit-breaker."""
+    return self.consecutive_failures >= self.hard_stop_limit
 
 
 class WorkspaceState:
@@ -594,6 +630,7 @@ class WorkspaceState:
     self.baseline_started_ns: int = 0
     self.modified_paths: list[str] = []
     self.discovered_paths: list[str] = []
+    self.read_files: list[str] = []
     self.snapshots: list[SnapshotRecord] = []
     self.best_snapshot: SnapshotRecord | None = None
     self.last_audit: dict[str, Any] | None = None
@@ -670,6 +707,10 @@ class WorkspaceState:
           seen_aw.add(wkey)
           self.verifier_actionable_warnings.append(dict(w))
 
+  def mark_read(self, path: str) -> None:
+    if path and not is_scratch_path(path, self.scratch_dir) and path not in self.read_files:
+      self.read_files.append(path)
+
   def mark_modified(self, path: str) -> None:
     if path and not is_scratch_path(path, self.scratch_dir) and path not in self.modified_paths:
       self.modified_paths.append(path)
@@ -739,6 +780,15 @@ class WorkspaceState:
         "### Executed State-Mutating MCP Actions (DO NOT DUPLICATE)\n"
         + self.actions.render_compact(),
     ])
+    if self.read_files:
+      sections.append(
+          "### Files Already Read (Cumulative Retrieval Breadth)\n"
+          + "\n".join(f"- {p}" for p in self.read_files[-30:])
+      )
+    if isinstance(self.last_audit, dict):
+      hd = len(self.last_audit.get("hard_defects") or [])
+      ok_s = "PASS" if self.last_audit.get("ok") else f"FAIL ({hd} hard defect(s))"
+      sections.append(f"### Latest Export Audit Status\n- {ok_s}")
     if self.connected_mcp_servers:
       queried = [s for s in self.connected_mcp_servers if s in self.queried_mcp_servers]
       unqueried = self.unqueried_mcp_servers()

@@ -20,6 +20,7 @@ import taskbridge
 
 from ple_agent import experts, prompts
 from ple_agent.client import (
+    _STREAM_RETRY_ERRORS,
     UNREAD_KEEP,
     CutOff,
     ModelClient,
@@ -32,6 +33,22 @@ from ple_agent.client import (
 from ple_agent.config import Config
 from ple_agent.state import WorkspaceState
 from ple_agent.tools import ToolExecutor
+
+_RECOVERABLE_API_ERRORS: tuple[type[BaseException], ...] = (
+    openai.OpenAIError,
+    *_STREAM_RETRY_ERRORS,
+)
+
+# High-precision zero-token warnings that justify 1 warm-cache pre-verify pass
+# while Solver's ~95%-cached KV prefix is still hot (Paper 2 Hermes verify-on-stop).
+_WARM_CACHE_ACTIONABLE_WARNINGS = frozenset({
+    "IFC_MEP_UNFED_SERVICE_WARNING",
+    "IFC_MEP_DISCONNECTED_NETWORK_WARNING",
+    "STUB_PDF_WARNING",
+    "STUB_BASIS_WARNING",
+    "NARRATIVE_JSON_ONLY_WARNING",
+    "REGISTER_EMPTY_SHEET_WARNING",
+})
 
 SEVERITY_TAGS = (
     "HARD_GATE_FAIL",
@@ -108,8 +125,6 @@ def should_rollback_repair(
     post_files: dict[str, Any],
 ) -> tuple[bool, str]:
   """Decides whether a repair round regressed deliverables enough to roll back."""
-  if len(post_hard) <= len(pre_hard):
-    return False, f"hard defects did not increase ({len(pre_hard)} -> {len(post_hard)})"
   missing_codes = {"MISSING_FILE", "NO_DELIVERABLES_FOUND"}
   pre_missing = sum(
       1 for d in pre_hard if isinstance(d, dict) and str(d.get("code") or "") in missing_codes
@@ -117,8 +132,12 @@ def should_rollback_repair(
   post_missing = sum(
       1 for d in post_hard if isinstance(d, dict) and str(d.get("code") or "") in missing_codes
   )
+  # Check missing-deliverable regressions FIRST (deleting a 2-defect file drops total
+  # defect count to 1 MISSING_FILE and must ALWAYS roll back!).
   if post_missing > pre_missing:
     return True, f"missing deliverables increased ({pre_missing} -> {post_missing})"
+  if len(post_hard) <= len(pre_hard):
+    return False, f"hard defects did not increase ({len(pre_hard)} -> {len(post_hard)})"
   pre_existing_regressed = any(
       _path_defect_count(post_hard, p) > _path_defect_count(pre_hard, p)
       for p in pre_paths
@@ -402,36 +421,50 @@ class WorkflowRunner:
         else "unlimited"
     )
     use_structured = self.config.mode == "fact_verify"
-    system_tmpl = (
-        prompts.FACT_VERIFY_SOLVER_SYSTEM
-        if use_structured
-        else prompts.SINGLE_SOLVER_SYSTEM
-    )
+    is_contract_clean = self.config.mode == "contract_clean"
     user_content = self.session.instruction
     if preflight:
       user_content = f"{user_content}\n\n---\n{preflight}"
 
-    fmt_kwargs: dict[str, Any] = {
-        "workdir": self.session.workdir,
-        "mcp": mcp_section,
-        "minutes": minutes,
-    }
     if use_structured:
-      fmt_kwargs["expert_guidance"] = (
+      exp_guide = (
           experts.render_expert_guidance(self.active_experts, role="solver")
           if self.config.discipline_experts
           else ""
       )
+      sys_prompt = prompts.build_solver_system(
+          workdir=self.session.workdir,
+          minutes=minutes,
+          mcp=mcp_section,
+          instruction=self.session.instruction,
+          active_experts=self.active_experts,
+          preflight=preflight,
+          has_mcp=bool(mcp_section or self.session.mcp_servers),
+          expert_guidance=exp_guide,
+      )
+    elif is_contract_clean:
+      sys_prompt = prompts.CONTRACT_CLEAN_SOLVER_SYSTEM.format(
+          workdir=self.session.workdir,
+          mcp=mcp_section,
+          minutes=minutes,
+      )
+    else:
+      sys_prompt = prompts.SINGLE_SOLVER_SYSTEM.format(
+          workdir=self.session.workdir,
+          mcp=mcp_section,
+          minutes=minutes,
+      )
     work_messages: list[dict[str, Any]] = [
-        {
-            "role": "system",
-            "content": system_tmpl.format(**fmt_kwargs),
-        },
+        {"role": "system", "content": sys_prompt},
         {"role": "user", "content": user_content},
     ]
 
     # Determine whether verification phase should be reserved on the clock.
-    verify_enabled = self.config.mode in ("simple_review", "fact_verify") and (
+    verify_enabled = self.config.mode in (
+        "simple_review",
+        "fact_verify",
+        "contract_clean",
+    ) and (
         self.total_budget is None
         or self.total_budget >= self.config.verify_min_budget_sec
     )
@@ -455,7 +488,7 @@ class WorkflowRunner:
           read_only=False,
           update_final=True,
       )
-    except openai.APIError as exc:
+    except _RECOVERABLE_API_ERRORS as exc:
       if self.client.total_calls == 0:
         raise
       api_interrupted_note = f"Model API interrupted during solver phase after {self.client.total_calls} call(s): {str(exc)[:200]}"
@@ -466,15 +499,14 @@ class WorkflowRunner:
     audit_report, audit_summary = await self.tools.run_audit()
     await self.session.log(f"post-solve audit: ok={audit_report.get('ok')}")
 
-    # Warm-cache pre-verify deterministic export-fix gate: fix concrete export
-    # defects (corrupt/missing/stale-cache/schema) while Solver's ~95%-cached KV
-    # prefix is still hot, BEFORE launching the cold Fresh Blind Verifier.
-    # Pure Fact-Ledger/revision conflicts still route directly to Blind Verifier.
+    # Expanded Hermes-style warm-cache pre-verify gate (Paper 2 §6.2): fix
+    # concrete export hard defects, high-precision actionable warnings (unfed/
+    # disconnected MEP, stub PDF/basis, empty register sheet), OR unqueried MCPs
+    # while Solver's ~95%-cached KV prefix is still hot, BEFORE cold verification.
     if (
         not api_interrupted_note
         and not self._token_budget_exhausted(reserve_tokens=2_000_000)
         and verify_enabled
-        and not audit_report.get("ok")
         and self.config.max_repair_rounds > 0
         and self._has_time_for(solver_reserve + 90.0)
     ):
@@ -484,7 +516,14 @@ class WorkflowRunner:
           if isinstance(d, dict)
           and str(d.get("code") or "") not in _FACT_LEDGER_DEFECT_CODES
       ]
-      if export_hard:
+      high_prec_warns = [
+          w
+          for w in (audit_report.get("warnings") or [])
+          if isinstance(w, dict)
+          and str(w.get("code") or "") in _WARM_CACHE_ACTIONABLE_WARNINGS
+      ]
+      unqueried_mcps = self.state.unqueried_mcp_servers()
+      if export_hard or high_prec_warns or unqueried_mcps:
         pre_ef_snap = None
         if self.state.candidate_deliverable_paths():
           await self.tools.take_snapshot("pre_exportfix_baseline")
@@ -492,17 +531,29 @@ class WorkflowRunner:
         pre_ef_paths = self._resolved_candidate_paths()
         pre_ef_hard = list(audit_report.get("hard_defects") or [])
         pre_ef_summary = summary
+        reasons = []
+        if export_hard:
+          reasons.append(f"{len(export_hard)} export hard defect(s)")
+        if high_prec_warns:
+          reasons.append(f"{len(high_prec_warns)} high-precision warning(s)")
+        if unqueried_mcps:
+          reasons.append(f"{len(unqueried_mcps)} unqueried MCP server(s): {', '.join(unqueried_mcps)}")
         await self.session.log(
-            f"pre-verify warm-cache export-fix triggered ({len(export_hard)} export hard defect(s))"
+            f"pre-verify warm-cache export-fix triggered ({'; '.join(reasons)})"
+        )
+        mcp_note = (
+            f"\nUnqueried connected MCP server(s): {', '.join(unqueried_mcps)} — "
+            "query them read-only to confirm no missed rulings/addenda/correspondence."
+            if unqueried_mcps
+            else ""
         )
         work_messages.append({
             "role": "user",
             "content": (
-                "Pre-verify deterministic export audit found actionable hard"
-                f" defects on disk:\n{audit_summary}\n\nFix these export"
-                " defects cleanly before independent blind verification,"
-                " re-run audit_deliverables to verify, and reply with your"
-                " updated factual summary."
+                "Pre-verify deterministic audit found actionable items on disk:\n"
+                f"{audit_summary}{mcp_note}\n\nFix every real defect/warning cleanly"
+                " before independent verification, re-run audit_deliverables, and"
+                " reply with your updated factual summary."
             ),
         })
         try:
@@ -515,7 +566,7 @@ class WorkflowRunner:
               update_final=True,
               max_turns=12,
           )
-        except openai.APIError as exc:
+        except _RECOVERABLE_API_ERRORS as exc:
           api_interrupted_note = f"Model API interrupted during pre-verify export-fix: {str(exc)[:200]}"
           await self.session.log(f"graceful post-work recovery: {api_interrupted_note}")
           ef_summary = ""
@@ -574,22 +625,52 @@ class WorkflowRunner:
             )
             or summary
         )
-      except openai.APIError as exc:
+      except _RECOVERABLE_API_ERRORS as exc:
         api_interrupted_note = f"Model API interrupted during export-fix: {str(exc)[:200]}"
         await self.session.log(f"graceful post-work recovery: {api_interrupted_note}")
       audit_report, audit_summary = await self.tools.run_audit()
 
+    # Conditional Critic Skip for experimental `contract_clean` mode (E10):
+    # Skip cold critic ONLY when task is non-MCP/non-rubric, audit passed with
+    # 0 hard defects & 0 actionable warnings, AND `/tmp/contract_verify.py` passed.
+    run_cold_verify = verify_enabled
+    if run_cold_verify and is_contract_clean:
+      from ple_agent import audit as _audit_mod  # pylint: disable=import-outside-toplevel
+
+      has_actionable_w = any(
+          isinstance(w, dict)
+          and str(w.get("code") or "") in _audit_mod.ACTIONABLE_WARNING_CODES
+          for w in (audit_report.get("warnings") or [])
+      )
+      is_review_or_mcp = bool(self.state.connected_mcp_servers) or bool(
+          re.search(
+              r"\b(memo|review|disposition|validation|rfi|submittal|rubric|email|correspondence|report)\b",
+              self.session.instruction or "",
+              re.I,
+          )
+      )
+      if audit_report.get("ok") and not has_actionable_w and not is_review_or_mcp:
+        c_res = await self.session.exec(
+            "test -f /tmp/contract_verify.py && python3 /tmp/contract_verify.py",
+            timeout_sec=45,
+        )
+        if c_res.get("exit_code") == 0:
+          await self.session.log(
+              "contract_clean: skipping cold critic (0 audit defects/warnings + /tmp/contract_verify.py PASS)"
+          )
+          run_cold_verify = False
+
     if (
         not api_interrupted_note
         and not self._token_budget_exhausted(reserve_tokens=2_000_000)
-        and verify_enabled
+        and run_cold_verify
         and self.config.max_repair_rounds > 0
     ):
       try:
         summary = await self._verify_and_repair(
             work_messages, solver_tools, summary, audit_report, audit_summary
         )
-      except openai.APIError as exc:
+      except _RECOVERABLE_API_ERRORS as exc:
         api_interrupted_note = f"Model API interrupted during verify/repair: {str(exc)[:200]}"
         await self.session.log(f"graceful post-work recovery: {api_interrupted_note}")
 
@@ -787,27 +868,58 @@ class WorkflowRunner:
             "## Connected MCP Server Coverage (Solver Phase)\n"
             + "\n".join(cov_lines)
         )
-      # Truly blind verification: withhold solver prose whenever deliverable files
-      # exist on disk so the verifier cannot anchor on the solver's narrative.
-      if not candidate_paths:
-        review_prompt_parts.append(
-            f"## Solver Final Response (verify independently; do not trust)\n{summary}"
+      # Truly blind verification: withhold solver narrative when pure file
+      # deliverables exist on disk so the verifier cannot anchor on solver prose.
+      # Include `final_message.md` inside `<UNTRUSTED_DELIVERABLE_TEXT>` when NO
+      # files exist OR when connected MCP / explicit reply-graded workflows make
+      # the final response itself a primary audited deliverable (H009).
+      expose_final_msg = (not candidate_paths) or (
+          bool(summary)
+          and (
+              bool(self.state.connected_mcp_servers)
+              or bool(
+                  re.search(
+                      r"\b(?:final\s+response|reply\s+with\s+(?:a|your)|in\s+your\s+final\s+message)\b",
+                      self.session.instruction or "",
+                      re.I,
+                  )
+              )
+          )
+      )
+      if expose_final_msg and summary:
+        if not candidate_paths:
+          review_prompt_parts.append(
+              "## Solver Final Response (verify independently; do not trust)\n"
+              f"<UNTRUSTED_DELIVERABLE_TEXT>\n{summary}\n</UNTRUSTED_DELIVERABLE_TEXT>"
+          )
+        else:
+          review_prompt_parts.append(
+              "## Delivered final_message.md Summary (UNTRUSTED deliverable prose"
+              " — verify every claim against reopened files & primary sources;"
+              " do NOT trust without independent check)\n"
+              f"<UNTRUSTED_DELIVERABLE_TEXT>\n{clip_text(summary, 6000)}\n</UNTRUSTED_DELIVERABLE_TEXT>"
+          )
+      if self.config.mode == "contract_clean":
+        verifier_sys = prompts.CONTRACT_CLEAN_CRITIC_SYSTEM.format(
+            workdir=self.session.workdir,
+            mcp=verifier_mcp,
+        )
+      else:
+        verifier_sys = prompts.build_verifier_system(
+            workdir=self.session.workdir,
+            mcp=verifier_mcp,
+            instruction=self.session.instruction,
+            active_experts=self.active_experts,
+            preflight=self.state.preflight_summary,
+            has_mcp=bool(verifier_mcp or self.session.mcp_servers),
+            expert_guidance=(
+                experts.render_expert_guidance(self.active_experts, role="verifier")
+                if self.config.discipline_experts
+                else ""
+            ),
         )
       verify_messages = [
-          {
-              "role": "system",
-              "content": prompts.BLIND_VERIFIER_SYSTEM.format(
-                  workdir=self.session.workdir,
-                  mcp=verifier_mcp,
-                  expert_guidance=(
-                      experts.render_expert_guidance(
-                          self.active_experts, role="verifier"
-                      )
-                      if self.config.discipline_experts
-                      else ""
-                  ),
-              ),
-          },
+          {"role": "system", "content": verifier_sys},
           {"role": "user", "content": "\n\n".join(review_prompt_parts)},
       ]
       verdict_text = await self._run_loop(
@@ -934,7 +1046,7 @@ class WorkflowRunner:
             update_final=True,
             max_turns=self.config.max_repair_turns,
         )
-      except openai.APIError as exc:
+      except _RECOVERABLE_API_ERRORS as exc:
         repair_api_err = True
         new_summary = ""
         await self.session.log(f"repair API error (checking rollback): {str(exc)[:200]}")
@@ -994,15 +1106,23 @@ class WorkflowRunner:
             audit_section=f"## Latest Deterministic Export Audit\n{audit_summary}",
         )
         work_messages.append({"role": "user", "content": fix_msg})
-        fix_summary = await self._run_loop(
-            work_messages,
-            solver_tools,
-            reserve_sec=self.finish_margin,
-            role="repair",
-            read_only=False,
-            update_final=True,
-            max_turns=10,
-        )
+        fix_api_err = False
+        try:
+          fix_summary = await self._run_loop(
+              work_messages,
+              solver_tools,
+              reserve_sec=self.finish_margin,
+              role="repair",
+              read_only=False,
+              update_final=True,
+              max_turns=10,
+          )
+        except _RECOVERABLE_API_ERRORS as exc:
+          fix_api_err = True
+          fix_summary = ""
+          await self.session.log(
+              f"export-fix {fix_pass} API error (checking rollback): {str(exc)[:200]}"
+          )
         post_audit2, post_audit_summary2 = await self.tools.run_audit()
         post_hard2 = list(post_audit2.get("hard_defects") or [])
         post_paths2 = self._resolved_candidate_paths()
@@ -1029,6 +1149,8 @@ class WorkflowRunner:
         if self.state.candidate_deliverable_paths():
           await self.tools.take_snapshot(f"post_exportfix_{round_idx + 1}_{fix_pass}")
           last_accepted_snap = self.state.snapshots[-1]
+        if fix_api_err:
+          break
         if len(post_hard2) >= len(pre_fix_hard):
           await self.session.log(
               f"export-fix pass {fix_pass} stopped: hard defects did not decrease ({len(pre_fix_hard)} -> {len(post_hard2)})"
@@ -1156,37 +1278,91 @@ class WorkflowRunner:
 
       nudges, head = 0, ""
       calls = list(reply.calls.values())
-      all_parallel_safe = (
-          len(calls) > 1
-          and all(
-              isinstance(a, dict) and self.tools.is_parallel_safe_tool(c["name"], a)
-              for c, a in zip(calls, parsed_args)
+
+      # Pi Truncation-Poisoning Guard (Paper 2 §6.2 / H004): when output hit
+      # max_output_tokens mid-tool-batch, fail ALL calls in this turn unexecuted
+      # so partial/corrupted arguments never mutate disk or external MCP state.
+      if reply.finish == "length":
+        for call in calls:
+          err_msg = (
+              f"error: tool call `{call['name']}` was skipped unexecuted because"
+              f" assistant output was truncated at {self.client.max_output}"
+              " tokens (finish_reason=length). Split large edits/writes or"
+              " multi-tool batches into smaller steps and retry."
           )
-      )
-      if all_parallel_safe:
-        exec_results = await asyncio.gather(*(
-            self.tools.execute_with_attachments(c["name"], a, read_only=read_only)
-            for c, a in zip(calls, parsed_args)
-        ))
-      else:
-        exec_results = []
-        for call, args in zip(calls, parsed_args):
-          if isinstance(args, dict):
+          guard = self.state.loop_detector.observe_parse_error(
+              call["name"], "truncated_length_batch"
+          )
+          if guard:
+            err_msg = f"{err_msg}\n{guard}"
+          messages.append(
+              {"role": "tool", "tool_call_id": call["id"], "content": err_msg}
+          )
+        if self.state.loop_detector.is_hard_stuck():
+          return await self._wrap_up(
+              messages,
+              tools,
+              role=role,
+              reason="Repeated truncated/failing tool calls hit the loop circuit-breaker.",
+              update_final=update_final,
+          )
+        continue
+
+      # Claude Code `partitionToolCalls()` + asyncio.Semaphore(6) (Paper 2 §6.2 / H005):
+      # partition into contiguous runs of parallel-safe calls vs solo non-safe calls,
+      # staying cleanly below PLE WebSocket protocol's 8-concurrent-request cap.
+      sem = asyncio.Semaphore(6)
+
+      async def _run_bounded(
+          c_name: str, c_args: dict[str, Any]
+      ) -> tuple[str, list[dict[str, Any]]]:
+        async with sem:
+          return await self.tools.execute_with_attachments(
+              c_name, c_args, read_only=read_only
+          )
+
+      exec_results: list[tuple[str, list[dict[str, Any]]]] = []
+      idx_c = 0
+      while idx_c < len(calls):
+        c_cur, a_cur = calls[idx_c], parsed_args[idx_c]
+        if isinstance(a_cur, dict) and self.tools.is_parallel_safe_tool(
+            c_cur["name"], a_cur
+        ):
+          run_end = idx_c + 1
+          while (
+              run_end < len(calls)
+              and isinstance(parsed_args[run_end], dict)
+              and self.tools.is_parallel_safe_tool(
+                  calls[run_end]["name"], parsed_args[run_end]
+              )
+          ):
+            run_end += 1
+          if run_end - idx_c > 1:
+            batch_res = await asyncio.gather(*(
+                _run_bounded(calls[k]["name"], parsed_args[k])
+                for k in range(idx_c, run_end)
+            ))
+            exec_results.extend(batch_res)
+          else:
+            exec_results.append(await _run_bounded(c_cur["name"], a_cur))
+          idx_c = run_end
+        else:
+          if isinstance(a_cur, dict):
             exec_results.append(
                 await self.tools.execute_with_attachments(
-                    call["name"], args, read_only=read_only
+                    c_cur["name"], a_cur, read_only=read_only
                 )
             )
           else:
-            exec_results.append((args, []))
+            guard = self.state.loop_detector.observe_parse_error(
+                c_cur["name"], str(a_cur)
+            )
+            err_txt = f"{a_cur}\n{guard}" if guard else str(a_cur)
+            exec_results.append((err_txt, []))
+          idx_c += 1
 
       pending_images: list[dict[str, Any]] = []
       for call, args, (result, atts) in zip(calls, parsed_args, exec_results):
-        if reply.finish == "length" and isinstance(args, str):
-          result += (
-              f" Output hit {self.client.max_output} tokens; write large files"
-              " in smaller parts."
-          )
         messages.append(
             {"role": "tool", "tool_call_id": call["id"], "content": result}
         )
@@ -1216,7 +1392,21 @@ class WorkflowRunner:
               },
           })
         messages.append({"role": "user", "content": content_blocks})
-        _prune_old_images(messages, keep_last=4)
+        # H003 (Paper 2 Hermes/Claude Code): NEVER mutate older messages mid-loop
+        # via _prune_old_images — keep KV prefix append-only and strip old images
+        # strictly at compaction boundaries!
+
+      if self.state.loop_detector.is_hard_stuck():
+        return await self._wrap_up(
+            messages,
+            tools,
+            role=role,
+            reason=(
+                f"Reached {self.state.loop_detector.consecutive_failures}"
+                " consecutive failing tool calls (doom-loop circuit-breaker)."
+            ),
+            update_final=update_final,
+        )
 
       if self.client.prompt_tokens_for(messages) > self.client.compact_threshold():
         await self._compact(messages, tools=tools, force=False)
@@ -1247,7 +1437,7 @@ class WorkflowRunner:
       reply = await self.client.complete(
           messages,
           tools,
-          tool_choice="auto",
+          tool_choice="none",
           reserve_sec=wrap_reserve,
           role="wrap_up" if role != "verifier" else "verifier",
           head="" if update_final else None,
@@ -1275,13 +1465,15 @@ class WorkflowRunner:
         (i, m) for i, m in enumerate(messages) if m.get("role") == "tool"
     ]
     cuts = 0
+    threshold = self.client.compact_threshold()
     pruned_imgs = _prune_old_images(messages, keep_last=0 if force else 2)
     if pruned_imgs:
       await self.session.log(f"compaction: pruned {pruned_imgs} older image attachment(s)")
-      self.client.set_prompt_tokens(messages, self.client.estimate_tokens(messages))
-      if force and (
-          not self.client.context_window
-          or self.client.prompt_tokens_for(messages) <= self.client.compact_threshold()
+      est_after_img = self.client.estimate_tokens(messages)
+      self.client.set_prompt_tokens(messages, est_after_img)
+      # Only stop early if pruning actually reclaimed meaningful headroom below threshold (H003).
+      if (force and (not self.client.context_window or est_after_img <= threshold)) or (
+          not force and est_after_img <= int(threshold * 0.85)
       ):
         return True
     deduped = _dedup_superseded_file_reads(messages, unread)
@@ -1289,11 +1481,10 @@ class WorkflowRunner:
       await self.session.log(
           f"compaction: deduplicated {deduped} superseded read_file output(s)"
       )
-      self.client.set_prompt_tokens(messages, self.client.estimate_tokens(messages))
-      if (
-          not force
-          or not self.client.context_window
-          or self.client.prompt_tokens_for(messages) <= self.client.compact_threshold()
+      est_after_dd = self.client.estimate_tokens(messages)
+      self.client.set_prompt_tokens(messages, est_after_dd)
+      if (force and (not self.client.context_window or est_after_dd <= threshold)) or (
+          not force and est_after_dd <= int(threshold * 0.85)
       ):
         return True
     size = max(
@@ -1306,7 +1497,7 @@ class WorkflowRunner:
     if force or len(messages) < 14:
       target = tool_msgs if force else tool_msgs[: -self.config.keep_recent_results]
       for _, m in target:
-        if force and self.client.context_window and size <= self.client.compact_threshold():
+        if force and self.client.context_window and size <= threshold:
           break
         content = m.get("content") or ""
         if len(content) > 600 and id(m) not in unread:
@@ -1322,11 +1513,21 @@ class WorkflowRunner:
         if (
             not force
             or not self.client.context_window
-            or self.client.prompt_tokens_for(messages) <= self.client.compact_threshold()
+            or self.client.prompt_tokens_for(messages) <= threshold
         ):
           return True
 
-    cut = len(messages) - 6
+    # Token-budgeted verbatim tail (Paper 2 Pi/Gemini CLI Rec 7 / H010): keep at
+    # least 6 messages AND up to min(24K, 25% of current est) verbatim tokens on
+    # long conversations while leaving enough earlier turns (>=10) to summarize.
+    cur_est = self.client.estimate_tokens(messages)
+    tail_budget = min(24000, max(0, cur_est // 4))
+    cut = max(2, len(messages) - 6)
+    min_cut = max(10, len(messages) // 2)
+    tail_toks = self.client.estimate_tokens(messages[cut:]) if cut < len(messages) else 0
+    while cut > min_cut and tail_toks < tail_budget:
+      cut -= 1
+      tail_toks = self.client.estimate_tokens(messages[cut:])
     while cut > 2 and (
         messages[cut].get("role") == "tool"
         or (
@@ -1340,16 +1541,12 @@ class WorkflowRunner:
     if cut < 10:
       if not force:
         return bool(cuts)
-      # If large unread tool results exist, let client._remedy trim them via
-      # cut_unread first rather than discarding the few recent turns.
       has_large_unread = any(
           len(m.get("content") or "") > 2 * UNREAD_KEEP
           for m in self.client.unread_tool_messages(messages)
       )
       if has_large_unread:
         return bool(cuts)
-      # Aggressive valid cut for short forced-overflow conversations: keep the
-      # newest non-tool turn boundary and compact earlier turns messages[2:cut].
       cut = len(messages) - 1
       while cut > 2 and (
           messages[cut].get("role") == "tool"
@@ -1372,20 +1569,27 @@ class WorkflowRunner:
       before_est = self.client.estimate_tokens(messages)
       notes_text = ""
       if not short_forced:
-        try:
-          notes_reply = await self.client.stream_once(
-              messages[:cut]
-              + [{"role": "user", "content": prompts.COMPACTION_SUMMARY_PROMPT}],
-              tools=tools or [],
-              tool_choice="none",
-              reserve_sec=self.finish_margin,
-              role="wrap_up",
-          )
-          await self.client.record_usage(notes_reply, messages[:cut])
-          if notes_reply.finish is not None:
-            notes_text = visible_text(notes_reply.text)
-        except Exception as exc:  # pylint: disable=broad-exception-caught
-          await self.session.log(f"compaction notes failed: {str(exc)[:180]}")
+        # Retry with tools=[] fallback if tool-bearing summary call fails (Paper 2 Mistral Vibe §9.5).
+        for attempt_tools in (tools or [], []):
+          try:
+            notes_reply = await self.client.stream_once(
+                messages[:cut]
+                + [{"role": "user", "content": prompts.COMPACTION_SUMMARY_PROMPT}],
+                tools=attempt_tools,
+                tool_choice="none",
+                reserve_sec=self.finish_margin,
+                role="compaction",
+            )
+            # Pass messages=None to prevent temporary slice id() leak into _conv_tokens!
+            await self.client.record_usage(notes_reply, None)
+            if notes_reply.finish is not None:
+              notes_text = visible_text(notes_reply.text)
+            if notes_text:
+              break
+          except Exception as exc:  # pylint: disable=broad-exception-caught
+            await self.session.log(f"compaction notes failed: {str(exc)[:180]}")
+            if not attempt_tools:
+              break
 
       if not notes_text:
         if not force:

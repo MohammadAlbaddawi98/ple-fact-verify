@@ -11,6 +11,7 @@ import asyncio
 import base64
 import io
 import json
+import math
 import posixpath
 import re
 import secrets
@@ -944,6 +945,8 @@ class ToolExecutor:
         template_schemas=self.state.template_schemas,
         source_documents=self.state.source_documents,
         has_libreoffice=self.state.has_libreoffice,
+        read_only=track_verifier,
+        workdir=self.session.workdir,
     )
     left = self.session.time_left() if hasattr(self.session, "time_left") else None
     audit_to = 120 if left is None else max(15, min(120, int(left - self.finish_margin_sec)))
@@ -1196,6 +1199,7 @@ class ToolExecutor:
       pass
 
   def find_mcp(self, query: str, *, read_only: bool = False) -> str:
+    """BM25-ranked MCP tool search (Paper 2 Codex/Hermes §8.3)."""
     words = [w for w in re.split(r"[^a-z0-9]+", query.lower()) if w]
     candidates = [
         item
@@ -1210,21 +1214,64 @@ class ToolExecutor:
             )
         )
     ]
+    if not candidates:
+      return f"no MCP tool matches {query!r}"
 
-    def score(item: tuple[str, tuple[MCPServerWrapper, dict[str, Any]]]) -> int:
+    # Pure-Python BM25 over tool name (3x boosted) + description + schema keys.
+    docs: list[tuple[tuple[str, tuple[MCPServerWrapper, dict[str, Any]]], list[str]]] = []
+    df: dict[str, int] = {}
+    for item in candidates:
       name, (_, t) = item
-      text = f"{name} {t.get('description') or ''}".lower()
-      return (
-          (query == name) * 100
-          + sum(w in name.lower() for w in words) * 3
-          + sum(w in text for w in words)
+      schema_props = " ".join(
+          str(k) for k in ((t.get("inputSchema") or {}).get("properties") or {}).keys()
       )
+      name_toks = [w for w in re.split(r"[^a-z0-9]+", name.lower()) if w]
+      body_toks = [
+          w
+          for w in re.split(
+              r"[^a-z0-9]+",
+              f"{t.get('description') or ''} {schema_props}".lower(),
+          )
+          if w
+      ]
+      toks = name_toks * 3 + body_toks
+      docs.append((item, toks))
+      for tok in set(toks):
+        df[tok] = df.get(tok, 0) + 1
 
-    best = [
-        item
-        for item in sorted(candidates, key=score, reverse=True)[:8]
-        if score(item) > 0
-    ]
+    n_docs = len(docs)
+    avgdl = max(1.0, sum(len(toks) for _, toks in docs) / float(n_docs))
+    k1, b = 1.5, 0.75
+
+    def bm25_score(
+        entry: tuple[tuple[str, tuple[MCPServerWrapper, dict[str, Any]]], list[str]]
+    ) -> float:
+      item, toks = entry
+      name = item[0]
+      if query.strip().lower() == name.lower():
+        return 1000.0
+      if not words:
+        return 0.0
+      dl = float(len(toks))
+      tf_map: dict[str, int] = {}
+      for tk in toks:
+        tf_map[tk] = tf_map.get(tk, 0) + 1
+      sc = 0.0
+      for w in words:
+        tf = tf_map.get(w, 0)
+        if tf == 0:
+          # Substring fallback for partial compound tool identifiers
+          if w in name.lower():
+            sc += 1.5
+          continue
+        idf = math.log(1.0 + (n_docs - df.get(w, 0) + 0.5) / (df.get(w, 0) + 0.5))
+        sc += idf * (tf * (k1 + 1.0)) / (tf + k1 * (1.0 - b + b * dl / avgdl))
+      return sc
+
+    scored = sorted(
+        ((bm25_score(e), e[0]) for e in docs), key=lambda x: x[0], reverse=True
+    )
+    best = [item for sc, item in scored[:8] if sc > 0.0]
     if not best:
       return f"no MCP tool matches {query!r}"
     found = [
@@ -1507,7 +1554,47 @@ class ToolExecutor:
       self.state.actions.record_success(name, args, out, annotations)
     return out
 
+  _HARDLINE_BASH_BLOCK_RE = re.compile(
+      r"(?:^|[;&|]\s*)rm\s+-[a-zA-Z]*[rf][a-zA-Z]*\s+(?:--no-preserve-root\s+)?(?:/\*?|/filesystem/?|/app/?)(?:\s|$|[;&|])"
+      r"|:\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:",
+      re.I,
+  )
+
+  @staticmethod
+  def _bash_error_steering_hint(exit_code: int, output: str) -> str:
+    """Actionable deterministic steering hints on common tool errors (Paper 3 Table 2)."""
+    if exit_code == 0 or not output:
+      return ""
+    out_low = output.lower()
+    if "modulenotfounderror" in out_low or "no module named" in out_low:
+      if "ifcopenshell" in out_low:
+        return (
+            "\n[TOOL HINT] `ifcopenshell` is not installed in the task container; "
+            "call the `audit_deliverables` tool (which runs host-side ifcopenshell fallback) "
+            "or parse/emit STEP text directly in stdlib Python."
+        )
+      return (
+          "\n[TOOL HINT] Missing Python package in task container; inspect installed packages "
+          "in Container Preflight or implement using installed stdlib/numpy/scipy packages."
+      )
+    if "command not found" in out_low and "libreoffice" in out_low:
+      return (
+          "\n[TOOL HINT] `libreoffice` is not installed here; write explicit pre-computed "
+          "numeric values alongside formulas or verify workbook outputs via `openpyxl`."
+      )
+    if "no such file or directory" in out_low and "/app/" in out_low:
+      return (
+          "\n[TOOL HINT] Check exact project paths from Container Preflight (`Source Project Documents`) "
+          "before retrying."
+      )
+    return ""
+
   async def _bash(self, command: str, timeout_sec: int = 120) -> str:
+    if self._HARDLINE_BASH_BLOCK_RE.search(command or ""):
+      return (
+          "error: blocked by hardline safety floor — destructive root/workspace "
+          "wipe command is forbidden. Clean only specific files or /tmp scratch paths."
+      )
     self._invalidate_audit_cache()
     cap = int(self.session.limits.get("exec_timeout_sec") or 600)
     left = self.session.time_left()
@@ -1518,10 +1605,9 @@ class ToolExecutor:
     )
     self._invalidate_audit_cache()
     note = " (timed out)" if res.get("timed_out") else ""
-    return (
-        f"exit code {res['exit_code']}{note}\n"
-        f"{res['output'] or '(no output)'}"
-    )
+    out_str = res["output"] or "(no output)"
+    hint = self._bash_error_steering_hint(int(res["exit_code"]), out_str)
+    return f"exit code {res['exit_code']}{note}\n{out_str}{hint}"
 
   async def _read_file(
       self,
@@ -1562,6 +1648,7 @@ class ToolExecutor:
           " (python3, openpyxl, pypdf, unzip -l, ...)"
       )
     decoded = data.decode("utf-8", "replace")
+    self.state.mark_read(resolved)
     fb_prefix = f"[resolved via project_root: {resolved}]\n" if used_fallback else ""
     if offset is None and limit is None:
       if len(decoded) <= 12000 and decoded.count("\n") <= 350:
@@ -1659,6 +1746,7 @@ class ToolExecutor:
           return f"error: could not read {resolved}: {exc}", []
       mime = self._detect_image_mime(raw_bytes)
       if mime and 0 < len(raw_bytes) <= MAX_VIEW_IMAGE_BYTES:
+        self.state.mark_read(resolved)
         b64 = base64.b64encode(raw_bytes).decode("ascii")
         meta = f"Attached image {resolved} ({mime}, {len(raw_bytes)} bytes, detail={detail})."
         return meta, [{"mime": mime, "b64": b64, "detail": detail, "label": resolved}]
@@ -1775,6 +1863,73 @@ class ToolExecutor:
     self._invalidate_audit_cache()
     return f"{resolved} now holds {size} bytes"
 
+  @staticmethod
+  def _closest_snippet(text: str, needle: str) -> str:
+    """Returns a short diagnostic snippet near the best-matching line when edit_file misses."""
+    n_lines = [ln.strip() for ln in (needle or "").splitlines() if ln.strip()]
+    if not n_lines:
+      return ""
+    anchor = n_lines[0].lower()
+    src_lines = text.splitlines()
+    best_i, best_sc = -1, 0.0
+    a_toks = set(re.findall(r"[a-z0-9_]+", anchor))
+    if not a_toks:
+      return ""
+    for i, ln in enumerate(src_lines):
+      lt = set(re.findall(r"[a-z0-9_]+", ln.lower()))
+      if not lt:
+        continue
+      ov = len(a_toks & lt) / float(max(1, len(a_toks)))
+      if ov > best_sc:
+        best_sc, best_i = ov, i
+    if best_i < 0 or best_sc < 0.45:
+      return ""
+    lo = max(0, best_i - 1)
+    hi = min(len(src_lines), best_i + 4)
+    preview = "\n".join(f"  L{idx + 1}: {src_lines[idx][:120]}" for idx in range(lo, hi))
+    return f"\nClosest region in file:\n{preview}"
+
+  @staticmethod
+  def _canonical_edit_replace(
+      text: str, old_text: str, new_text: str, replace_all: bool
+  ) -> tuple[str | None, int]:
+    """Pi byte-fidelity canonicalization fallback (CRLF & trailing-whitespace tolerant, strictly unique)."""
+    # 1. CRLF normalization while preserving target file line endings.
+    eol = "\r\n" if "\r\n" in text else "\n"
+    t_lf = text.replace("\r\n", "\n")
+    o_lf = old_text.replace("\r\n", "\n")
+    n_lf = new_text.replace("\r\n", "\n")
+    cnt = t_lf.count(o_lf) if o_lf else 0
+    if cnt == 1 or (cnt > 1 and replace_all):
+      upd = t_lf.replace(o_lf, n_lf, -1 if replace_all else 1)
+      return (upd.replace("\n", eol) if eol == "\r\n" else upd), (cnt if replace_all else 1)
+    if cnt > 1:
+      return None, cnt
+    # 2. Line-by-line trailing-whitespace stripped exact match (never fuzzy similarity).
+    t_lines = t_lf.splitlines(keepends=True)
+    o_lines = o_lf.splitlines()
+    if not o_lines or len(o_lines) > len(t_lines):
+      return None, 0
+    o_norm = [ln.rstrip() for ln in o_lines]
+    t_norm = [ln.rstrip("\r\n").rstrip() for ln in t_lines]
+    hits = [
+        i
+        for i in range(len(t_norm) - len(o_norm) + 1)
+        if t_norm[i : i + len(o_norm)] == o_norm
+    ]
+    if len(hits) == 0:
+      return None, 0
+    if len(hits) > 1 and not replace_all:
+      return None, len(hits)
+    out_lines = list(t_lines)
+    rep_block = n_lf + ("\n" if n_lf and not n_lf.endswith("\n") and o_lf.endswith("\n") else "")
+    for idx in reversed(hits if replace_all else hits[:1]):
+      tail_nl = "\n" if out_lines[idx + len(o_norm) - 1].endswith("\n") else ""
+      piece = n_lf + (tail_nl if tail_nl and not n_lf.endswith("\n") else "")
+      out_lines[idx : idx + len(o_norm)] = [piece]
+    upd = "".join(out_lines)
+    return (upd.replace("\n", eol) if eol == "\r\n" else upd), (len(hits) if replace_all else 1)
+
   async def _edit_file(
       self, path: str, old_text: str, new_text: str, replace_all: bool
   ) -> str:
@@ -1783,7 +1938,19 @@ class ToolExecutor:
     text = (await self.session.read_file(resolved)).decode("utf-8")
     count = text.count(old_text) if old_text else 0
     if count == 0:
-      return f"error: old_text not found in {resolved}"
+      upd_canon, c_cnt = self._canonical_edit_replace(text, old_text, new_text, replace_all)
+      if upd_canon is not None:
+        await self._atomic_write_text(resolved, upd_canon)
+        self.state.mark_modified(resolved)
+        self._invalidate_audit_cache()
+        return f"replaced {c_cnt} occurrence(s) in {resolved} (canonicalized line endings/whitespace)"
+      if c_cnt > 1:
+        return (
+            f"error: old_text occurs {c_cnt} times in {resolved} after whitespace"
+            " normalization; add context or set replace_all=true"
+        )
+      snippet = self._closest_snippet(text, old_text)
+      return f"error: old_text not found in {resolved}.{snippet}"
     if count > 1 and not replace_all:
       return (
           f"error: old_text occurs {count} times in {resolved}; add context or"

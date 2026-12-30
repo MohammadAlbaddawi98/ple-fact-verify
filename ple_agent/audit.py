@@ -291,6 +291,10 @@ for _prio, tpath, bn_low, ext, is_strict in _tmpl_candidates:
                 if nested_obj_keys:
                     sheets["_json_nested_dict_keys"] = nested_obj_keys
                 nested_req_keys = {}
+                _GENERIC_NUM_KEY_RE = re.compile(
+                    r"^(?:zone|item|case|circuit|feeder|node|row|entry|key|elem|element|group|obj|section|id|sample|example)[_-]?\d+$",
+                    re.I,
+                )
                 for k, v in top_items:
                     if not (
                         isinstance(v, dict)
@@ -301,6 +305,7 @@ for _prio, tpath, bn_low, ext, is_strict in _tmpl_candidates:
                     ckeys = [str(ck) for ck in v.keys()]
                     if all(
                         ck
+                        and not _GENERIC_NUM_KEY_RE.match(ck)
                         and not any(
                             tok in ck.lower()
                             for tok in ("<", ">", "{", "}", "example", "sample", "placeholder", "your_")
@@ -439,6 +444,8 @@ template_schemas = payload.get("template_schemas") or {}
 source_documents = payload.get("source_documents") or []
 _lo_cfg = payload.get("has_libreoffice")
 has_libreoffice = True if _lo_cfg is None else bool(_lo_cfg)
+read_only = bool(payload.get("read_only", False))
+workdir = str(payload.get("workdir") or "")
 register_texts = []
 
 _TMPL_SUFFIX_RE = re.compile(r"(?:[_-]+(?:template|blank|starter|example|sample))+$", re.I)
@@ -1516,7 +1523,8 @@ def audit_py(path, label):
         extracted_texts[label] = src[:200000]
         info = {"syntax_ok": True, "lines": len(src.splitlines())}
         if (
-            re.search(r"\bimport\s+(?:ifcopenshell|ezdxf)\b|\bfrom\s+(?:ifcopenshell|ezdxf)\b", src)
+            not read_only
+            and re.search(r"\bimport\s+(?:ifcopenshell|ezdxf)\b|\bfrom\s+(?:ifcopenshell|ezdxf)\b", src)
             and "__main__" in src
             and not re.search(r"\b(rmtree|os\.remove|os\.unlink|subprocess\.|os\.system)\b", src)
         ):
@@ -2509,7 +2517,7 @@ _emit({"ran": True, "info": info, "defects": defects, "warnings": warnings, "geo
                         f"MEP service network(s) split into multiple disconnected components (>0.50 m gap — verify continuous feed from service entry to every served row/equipment, ignoring legitimately separate supply/return loops): {', '.join(disconnected_svcs[:4])}",
                     )
                 svc_extents = {}
-                for svc_key, grp in service_groups.items():
+                for svc_key, grp in by_svc.items():
                     if not grp:
                         continue
                     svc_extents[svc_key] = {
@@ -2587,11 +2595,9 @@ _emit({"ran": True, "info": info, "defects": defects, "warnings": warnings, "geo
                                                 if isinstance(item, dict):
                                                     _scan_entries(item, depth + 1, default_reach)
                                     _scan_entries(jobj)
-                        if declared_entries and all_geom_boxes:
-                            sc_x0 = min(b[0] for b in all_geom_boxes)
-                            sc_y0 = min(b[1] for b in all_geom_boxes)
-                            sc_x1 = max(b[3] for b in all_geom_boxes)
-                            sc_y1 = max(b[4] for b in all_geom_boxes)
+                        if declared_entries and g_has_verts:
+                            sc_x0, sc_y0 = float(g_min[0]), float(g_min[1])
+                            sc_x1, sc_y1 = float(g_max[0]), float(g_max[1])
                             sc_span = max(abs(sc_x0), abs(sc_y0), abs(sc_x1), abs(sc_y1), 1.0)
                             unfed = []
                             for sname, ex_raw, ey_raw, reach_m, src_fn in declared_entries:
@@ -2602,11 +2608,17 @@ _emit({"ran": True, "info": info, "defects": defects, "warnings": warnings, "geo
                                     continue
                                 sn_low = sname.lower().replace("-", "_").replace(" ", "_")
                                 matched_segs = []
-                                for sk, grp in service_groups.items():
+                                _SVC_IFC_GROUPS = (
+                                    ("busway", "cable", "tray", "conduit", "power", "elec", "fiber", "cablecarrier"),
+                                    ("pipe", "water", "chilled", "cw", "plumb", "hydronic", "sprinkler", "fire"),
+                                    ("duct", "hvac", "air", "vent", "exhaust", "supply"),
+                                )
+                                for sk, grp in by_svc.items():
                                     sk_low = sk.lower().replace("-", "_").replace(" ", "_")
                                     if sn_low in sk_low or any(
-                                        (tok in sn_low and tok in sk_low)
-                                        for tok in ("busway", "cable", "conduit", "pipe", "water", "duct", "hvac", "chilled", "power", "fiber")
+                                        any(t1 in sn_low for t1 in grp_toks)
+                                        and any(t2 in sk_low for t2 in grp_toks)
+                                        for grp_toks in _SVC_IFC_GROUPS
                                     ):
                                         matched_segs.extend(grp)
                                 if not matched_segs:
@@ -4076,7 +4088,7 @@ def audit_ifc_bytes_locally(data: bytes, label: str) -> dict[str, Any]:
               f"MEP service network(s) split into multiple disconnected components (>0.50 m gap — verify continuous feed from service entry to every served row/equipment, ignoring legitimately separate supply/return loops): {', '.join(disconnected_svcs[:4])}",
           )
         svc_extents: dict[str, Any] = {}
-        for svc_key, grp in service_groups.items():
+        for svc_key, grp in by_svc.items():
           if not grp:
             continue
           svc_extents[svc_key] = {
@@ -4243,6 +4255,8 @@ def build_audit_command(
     template_schemas: dict[str, Any] | None = None,
     source_documents: list[str] | None = None,
     has_libreoffice: bool | None = None,
+    read_only: bool = False,
+    workdir: str = "",
 ) -> str:
   """Returns a safe bash command executing the deterministic reopened-file auditor."""
   payload = {
@@ -4253,6 +4267,8 @@ def build_audit_command(
       "template_schemas": template_schemas or {},
       "source_documents": source_documents or [],
       "has_libreoffice": has_libreoffice,
+      "read_only": bool(read_only),
+      "workdir": str(workdir or ""),
   }
   return _python_exec_cmd(_AUDIT_PY, payload_obj=payload)
 
@@ -4318,6 +4334,10 @@ def format_audit_summary(report: dict[str, Any]) -> str:
       size = info.get("size", info.get("file_count", "?"))
       lines.append(f"  FILE OK: {path} (size/count={size})")
       extents = info.get("mep_service_extents")
+      if not isinstance(extents, dict) or not extents:
+        det = info.get("details")
+        if isinstance(det, dict):
+          extents = det.get("mep_service_extents")
       if isinstance(extents, dict) and extents:
         parts = [
             f"{sk}({v.get('count')} segs X={v['min_m'][0]}..{v['max_m'][0]}m Y={v['min_m'][1]}..{v['max_m'][1]}m Z={v['min_m'][2]}..{v['max_m'][2]}m)"

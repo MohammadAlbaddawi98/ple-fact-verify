@@ -5,7 +5,7 @@ from __future__ import annotations
 import dataclasses
 import os
 
-VALID_MODES = ("single", "simple_review", "fact_verify")
+VALID_MODES = ("single", "simple_review", "fact_verify", "contract_clean")
 VALID_EFFORTS = ("default", "low", "medium", "high", "xhigh", "max")
 
 
@@ -134,13 +134,17 @@ class Config:
     )
 
   def effort_for_role(self, role: str) -> str | None:
-    """Returns reasoning_effort value to send, or None to defer to gateway max."""
-    if (
-        self.adaptive_effort
-        and self.supports_reasoning_effort
-        and role == "blind_spec"
-    ):
-      return "medium"
+    """Returns reasoning_effort value to send, or None to defer to gateway max.
+
+    Preserves identical effort across same-conversation roles (solver/repair/wrap_up)
+    to avoid KV prompt-cache invalidation, while lowering effort on standalone cold
+    utility calls (blind_spec -> medium, compaction -> low).
+    """
+    if self.adaptive_effort and self.supports_reasoning_effort:
+      if role == "compaction":
+        return "low"
+      if role == "blind_spec":
+        return "medium"
     if self.reasoning_effort == "default":
       # Omitting reasoning_effort lets the evaluation gateway / kit model_proxy
       # inject each model's maximum (`xhigh` on Gemini 4 Neon/Hydrogen/Helium,

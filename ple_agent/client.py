@@ -289,11 +289,15 @@ def normalize_message_roles(messages: list[dict[str, Any]]) -> list[dict[str, An
 def mark_claude_cache(
     messages: list[dict[str, Any]], is_claude: bool
 ) -> list[dict[str, Any]]:
-  """Marks system prompt and newest message with ephemeral cache breakpoints for Claude."""
+  """Marks system prompt, static instruction/preflight, and newest message for Claude caching."""
   if not is_claude or not messages:
     return messages
   out = list(messages)
-  for idx in {0, len(out) - 1}:
+  # Up to 3 breakpoints ({0, 1, len-1}, within Anthropic's 4-breakpoint cap; Paper 2 Hermes system_and_3).
+  bp_indices = {0, len(out) - 1}
+  if len(out) > 2:
+    bp_indices.add(1)
+  for idx in bp_indices:
     m = out[idx]
     content = m.get("content")
     if isinstance(content, str) and content:
@@ -515,6 +519,8 @@ class ModelClient:
     self.total_input_tokens = 0
     self.total_output_tokens = 0
     self.total_cache_read_tokens = 0
+    self._chars_per_token: float = 4.0
+    self._last_conv_input: dict[int, int] = {}
 
   async def aclose(self) -> None:
     await self.sdk.close()
@@ -528,7 +534,7 @@ class ModelClient:
     cached = self._conv_tokens.get(id(messages))
     if cached is not None:
       return cached
-    return self.estimate_tokens(messages)
+    return self.calibrated_estimate_tokens(messages)
 
   def set_prompt_tokens(
       self, messages: list[dict[str, Any]] | None, tokens: int
@@ -557,8 +563,17 @@ class ModelClient:
         min(self.config.compact_at_tokens, self.context_window - room - CONTEXT_MARGIN),
     )
 
+  def calibrated_estimate_tokens(self, messages: list[dict[str, Any]]) -> int:
+    total_chars = self._count_message_chars(messages)
+    cpt = max(2.0, min(5.5, float(getattr(self, "_chars_per_token", 4.0))))
+    return max(1, int(total_chars / cpt))
+
   @staticmethod
   def estimate_tokens(messages: list[dict[str, Any]]) -> int:
+    return ModelClient._count_message_chars(messages) // 4
+
+  @staticmethod
+  def _count_message_chars(messages: list[dict[str, Any]]) -> int:
     total_chars = 0
     for m in messages:
       clean: dict[str, Any] = {}
@@ -576,7 +591,7 @@ class ModelClient:
         else:
           clean[k] = v
       total_chars += len(json.dumps(clean))
-    return total_chars // 4
+    return total_chars
 
   def _learn_context(
       self, error: str, messages: list[dict[str, Any]] | None = None
@@ -656,17 +671,30 @@ class ModelClient:
     return True
 
   async def record_usage(
-      self, reply: Reply, messages: list[dict[str, Any]]
+      self, reply: Reply, messages: list[dict[str, Any]] | None
   ) -> None:
     self.total_calls += 1
     if reply.usage is None:
-      self.set_prompt_tokens(messages, self.estimate_tokens(messages))
+      if messages is not None:
+        self.set_prompt_tokens(messages, self.estimate_tokens(messages))
       return
     inp = int(reply.usage.prompt_tokens or 0)
     out = int(reply.usage.completion_tokens or 0)
     details = getattr(reply.usage, "prompt_tokens_details", None)
     cached = int(getattr(details, "cached_tokens", 0) or 0)
-    self.set_prompt_tokens(messages, inp)
+    if messages is not None:
+      prev_in = self._last_conv_input.get(id(messages), 0)
+      self._last_conv_input[id(messages)] = inp
+      if inp >= 1000:
+        obs_chars = self._count_message_chars(messages)
+        if obs_chars > 0:
+          obs_cpt = max(2.0, min(5.5, obs_chars / float(inp)))
+          self._chars_per_token = 0.75 * self._chars_per_token + 0.25 * obs_cpt
+      if prev_in >= 20000 and inp >= 20000 and (cached / float(inp)) < 0.45:
+        await self.session.log(
+            f"cache-hit drop detected: cached={cached}/{inp} ({100.0 * cached / inp:.1f}%)"
+        )
+      self.set_prompt_tokens(messages, inp)
     self.total_input_tokens += inp
     self.total_output_tokens += out
     self.total_cache_read_tokens += cached
