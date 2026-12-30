@@ -1,7 +1,7 @@
 {
   "format": 1,
   "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
-  "created": "2026-12-29T21:28:30Z",
+  "created": "2026-12-30T20:07:50Z",
   "harness": {
     "name": "ple-fact-verify",
     "model_api": "google-cloud/gemini-4-neon",
@@ -31,6 +31,34 @@
     "dirty": false
   },
   "tasks": {
+    "data-center-site-model": {
+      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
+      "run": "run23a1-neon-v410-site-fire",
+      "trial": "data-center-site-model__SkCnJiM",
+      "ended": "ok",
+      "reward": 1.0,
+      "tree": "076ff97e05d2184f592d3e420c085254eacb129b00620168c3b4b978db7fee7d",
+      "files": {
+        "app/files/frontier__DCBim__p6_002/submission/model.ifc": "efa49cdb9b4d55cbc070d8343e99ef833e178e16"
+      },
+      "final_message": "8bd5deed45be85e7157e101307657b82f5fe8e97",
+      "deleted": [],
+      "skipped": []
+    },
+    "fire-test-validation-memo": {
+      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
+      "run": "run23a1-neon-v410-site-fire",
+      "trial": "fire-test-validation-memo__RmvA55x",
+      "ended": "ok",
+      "reward": 0.855769,
+      "tree": "076ff97e05d2184f592d3e420c085254eacb129b00620168c3b4b978db7fee7d",
+      "files": {
+        "app/files/output/CFDME-2025-041_E119_validation_memo_revA.docx": "7912af7b33e38ad58b62333702ff602d0bc0f6ce"
+      },
+      "final_message": "3c9d62c8d857ac66eae55cd4980dc5ee0c0d9d46",
+      "deleted": [],
+      "skipped": []
+    },
     "lv-cable-sizing": {
       "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
       "run": "run23a2-neon-v410-roof-lv",
@@ -70,121 +98,6 @@
         "filesystem/final_batch4__mechanical_task3_ct_heat_lcc__blind/output/submission.zip": "ab48dc0702ac38def44b69f5b0eacb38883672fa"
       },
       "final_message": "0d3b953175a29287949f28cf362c259a9823e622",
-      "deleted": [],
-      "skipped": []
-    },
-    "eor-review-corrections": {
-      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
-      "run": "run25a-g3f-v410-holdout-k1",
-      "trial": "eor-review-corrections__9J2n9hs",
-      "ended": "ok",
-      "reward": 0.091373,
-      "tree": null,
-      "files": {
-        "filesystem/dc_structural__eor_revision__blind/output/submission.zip": "08ea921b16dde1d3385cd9590d329012775c8d75"
-      },
-      "final_message": "99e801f515bd1507ae3915f46ec638ad7ab355f4",
-      "deleted": [],
-      "skipped": []
-    },
-    "landscape-sheet-revision": {
-      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
-      "run": "run25a-g3f-v410-holdout-k1",
-      "trial": "landscape-sheet-revision__N37bJMa",
-      "ended": "ok",
-      "reward": 0.077922,
-      "tree": null,
-      "files": {
-        "app/files/generate_memo.py": "48b4bf4f719823af64ce633c7a47cb1083bad98a",
-        "app/files/output/memo_to_callaway.docx": "5f7302a1cb2c38e8281dc82ba066c917e3da469e",
-        "app/files/output/memo_to_callaway.pdf": "51a397f40499f412732d67d878050ad5def302ee",
-        "app/files/output/resubmittal_analysis.txt": "bf969843157f8872c0242efc749e7cc7b20d7fbf"
-      },
-      "final_message": "80e9cadc130d00681094195b349c564cfa70a04b",
-      "deleted": [],
-      "skipped": []
-    },
-    "cooling-water-flush-plan": {
-      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
-      "run": "run25b-g3f-v410-holdout-k2",
-      "trial": "cooling-water-flush-plan__Fma8Me6",
-      "ended": "ok",
-      "reward": 0.102778,
-      "tree": null,
-      "files": {
-        "filesystem/final_batch4__mechanical_task5_pcw_flush_mop__blind/output/submission.zip": "a80ef6ba7c44c22230d50dd22581bb8005e6dc58"
-      },
-      "final_message": "04ed8992f1743ca8403688438b7d1210678e658e",
-      "deleted": [],
-      "skipped": []
-    },
-    "division-26-specifications": {
-      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
-      "run": "run25b-g3f-v410-holdout-k2",
-      "trial": "division-26-specifications__Y2zdpAY",
-      "ended": "ok",
-      "reward": 0.122797,
-      "tree": null,
-      "files": {
-        "filesystem/final_batch4__electrical_task8_electrical_specs__blind/output/submission.zip": "35e0dd6b2ac0d08925c804021cd505641c8bf247"
-      },
-      "final_message": "d421e2302d13110d5565119b452fc8b73650def4",
-      "deleted": [],
-      "skipped": []
-    },
-    "seismic-diaphragm-shear": {
-      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
-      "run": "run25c-g3f-v410-tune-k2a",
-      "trial": "seismic-diaphragm-shear__4WvQEuM",
-      "ended": "ok",
-      "reward": 0.0,
-      "tree": null,
-      "files": {
-        "filesystem/final_batch4__structural_task6_seismic_diaphragm_shear__blind/output/submission.zip": "78e964b1af991433b7ba79c50502b2a60bb5b918"
-      },
-      "final_message": "a762709dd2c96737c8f45df4246bd11c1ef35b57",
-      "deleted": [],
-      "skipped": []
-    },
-    "wind-diaphragm-shear": {
-      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
-      "run": "run25d1-g3f-v410-mv-wind",
-      "trial": "wind-diaphragm-shear__2bDsWZ7",
-      "ended": "ok",
-      "reward": 0.04127,
-      "tree": null,
-      "files": {
-        "filesystem/final_batch4__structural_task5_wind_diaphragm_shear__blind/output/submission.zip": "b27bb9109580580931d22f9bb8e7cac5bbee01a5"
-      },
-      "final_message": "96f4c6b91cbb44f01476e8073e685494c94f7ac0",
-      "deleted": [],
-      "skipped": []
-    },
-    "data-center-site-model": {
-      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
-      "run": "run23a1-neon-v410-site-fire",
-      "trial": "data-center-site-model__SkCnJiM",
-      "ended": "ok",
-      "reward": 1.0,
-      "tree": "076ff97e05d2184f592d3e420c085254eacb129b00620168c3b4b978db7fee7d",
-      "files": {
-        "app/files/frontier__DCBim__p6_002/submission/model.ifc": "efa49cdb9b4d55cbc070d8343e99ef833e178e16"
-      },
-      "final_message": "8bd5deed45be85e7157e101307657b82f5fe8e97",
-      "deleted": [],
-      "skipped": []
-    },
-    "fire-test-validation-memo": {
-      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
-      "run": "run23a1-neon-v410-site-fire",
-      "trial": "fire-test-validation-memo__RmvA55x",
-      "ended": "ok",
-      "reward": 0.855769,
-      "tree": "076ff97e05d2184f592d3e420c085254eacb129b00620168c3b4b978db7fee7d",
-      "files": {
-        "app/files/output/CFDME-2025-041_E119_validation_memo_revA.docx": "7912af7b33e38ad58b62333702ff602d0bc0f6ce"
-      },
-      "final_message": "3c9d62c8d857ac66eae55cd4980dc5ee0c0d9d46",
       "deleted": [],
       "skipped": []
     },
