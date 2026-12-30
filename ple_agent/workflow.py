@@ -705,18 +705,21 @@ class WorkflowRunner:
       pre_paths: set[str],
       phase_label: str,
       snap: Any = None,
-  ) -> None:
-    """Restores deliverables and cleans stray files if a read-only phase mutated disk."""
+  ) -> bool:
+    """Restores deliverables and cleans stray files if a read-only phase mutated disk.
+
+    Returns True iff disk deliverables were mutated and restored.
+    """
     target_snap = snap or (self.state.snapshots[-1] if self.state.snapshots else None)
     if target_snap is None or pre_hashes is None:
-      return
+      return False
     await self.tools.discover_modified_deliverables()
     post_paths = self._resolved_candidate_paths()
     post_hashes = await self.tools.compute_deliverable_hashes()
     extra_discovered = post_paths - pre_paths
     hash_changed = post_hashes is None or post_hashes != pre_hashes
     if not hash_changed and not extra_discovered:
-      return
+      return False
     extra_from_hashes = (
         {
             self.tools.resolve_path(p)
@@ -734,6 +737,7 @@ class WorkflowRunner:
         f"{phase_label} READ-ONLY GUARD: restored mutated deliverables and"
         f" removed {len(extra_paths)} extra path(s). {rb}"
     )
+    return True
 
   async def _verify_and_repair(
       self,
@@ -823,19 +827,20 @@ class WorkflowRunner:
       pre_verify_paths = self._resolved_candidate_paths()
       pre_verify_hashes = await self.tools.compute_deliverable_hashes()
       candidate_paths = self.state.candidate_deliverable_paths()
-      review_prompt_parts = [f"## Task Instruction\n{self.session.instruction}"]
+      review_prompt_parts = [
+          "## Candidate Deliverable Paths (ALREADY ON DISK — INSPECT THESE EXISTING FILES FIRST; DO NOT RECREATE OR OVERWRITE THEM)\n"
+          + (
+              "\n".join(f"- {p}" for p in candidate_paths)
+              or "(check workdir for deliverables)"
+          ),
+          f"## Deterministic Export Audit\n{audit_summary}",
+          "## Task Requirements (READ-ONLY SPECIFICATION — DO NOT RE-SOLVE; AUDIT EXISTING DELIVERABLES AGAINST THESE REQUIREMENTS)\n"
+          f"<TASK_REQUIREMENTS_READ_ONLY>\n{self.session.instruction}\n</TASK_REQUIREMENTS_READ_ONLY>",
+      ]
       if blind_spec:
         review_prompt_parts.append(
             f"## Independent Blind Verification Contract\n{blind_spec}"
         )
-      review_prompt_parts.append(f"## Deterministic Export Audit\n{audit_summary}")
-      review_prompt_parts.append(
-          "## Candidate Deliverable Paths\n"
-          + (
-              "\n".join(f"- {p}" for p in candidate_paths)
-              or "(check workdir for deliverables)"
-          )
-      )
       if self.state.source_documents:
         from ple_agent.tools import _collapse_preflight_docs  # pylint: disable=import-outside-toplevel
 
@@ -935,7 +940,7 @@ class WorkflowRunner:
       )
       # Guard read-only verifier integrity: if verifier altered deliverables or
       # created stray files via bash despite instructions, restore immediately.
-      await self._guard_readonly_integrity(
+      verifier_mutated = await self._guard_readonly_integrity(
           pre_verify_hashes, pre_verify_paths, "VERIFIER", snap=last_accepted_snap
       )
 
@@ -1007,6 +1012,26 @@ class WorkflowRunner:
         )
 
       assessment = parse_verifier_verdict(verdict_text)
+      if verifier_mutated and assessment.passed:
+        from ple_agent import audit as _audit_mod  # pylint: disable=import-outside-toplevel
+
+        rem_actionable = [
+            f"- [{w.get('code')}] {w.get('path')}: {w.get('message')}"
+            for w in (audit_report.get("warnings") or [])
+            if isinstance(w, dict)
+            and str(w.get("code") or "") in _audit_mod.ACTIONABLE_WARNING_CODES
+        ]
+        await self.session.log(
+            "VERIFIER PASS INVALIDATED: read-only verifier mutated deliverables before returning PASS"
+            f" (effective_hard={len(effective_hard)}, actionable_warnings={len(rem_actionable)})"
+        )
+        if effective_hard or rem_actionable:
+          verdict_text = (
+              "[HARD_GATE_FAIL] Read-only verifier verdict was discarded because it attempted to rewrite deliverables; "
+              "address all remaining deterministic audit defects/warnings on the existing files:\n"
+              + "\n".join(rem_actionable[:8])
+          )
+          assessment = parse_verifier_verdict(verdict_text)
       await self.session.log(
           f"verifier round {round_idx + 1}: passed={assessment.passed}"
           f" counts={assessment.counts}"

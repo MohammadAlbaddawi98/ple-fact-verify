@@ -1391,7 +1391,9 @@ class ToolExecutor:
 
     if name == "bash":
       return await self._bash(
-          str(args["command"]), int(args.get("timeout_sec") or 120)
+          str(args["command"]),
+          int(args.get("timeout_sec") or 120),
+          read_only=read_only,
       )
     if name == "read_file":
       return await self._read_file(
@@ -1582,6 +1584,11 @@ class ToolExecutor:
           "\n[TOOL HINT] `libreoffice` is not installed here; write explicit pre-computed "
           "numeric values alongside formulas or verify workbook outputs via `openpyxl`."
       )
+    if "audit_deliverables" in out_low and "command not found" in out_low:
+      return (
+          "\n[TOOL HINT] `audit_deliverables` is a structured function tool call, "
+          "NOT a bash command — invoke the `audit_deliverables` tool directly."
+      )
     if "no such file or directory" in out_low and "/app/" in out_low:
       return (
           "\n[TOOL HINT] Check exact project paths from Container Preflight (`Source Project Documents`) "
@@ -1589,12 +1596,39 @@ class ToolExecutor:
       )
     return ""
 
-  async def _bash(self, command: str, timeout_sec: int = 120) -> str:
+  _READONLY_VERIFIER_MUTATION_RE = re.compile(
+      r"(?:^|[;&|\n])\s*zip\s+"
+      r"|(?:^|[;&|\n])\s*mkdir\s+(?:-p\s+)?(?!/tmp/)(?:\S*/)?(?:output|outputs|submission|deliverables?)(?:\s|$|[;&|\n])"
+      r"|(?:^|[;&|\n])\s*mv\s+(?:[^\n]*?\s+)?(?!/tmp/)(?:\S*/)?(?:output|outputs|submission|deliverables?|\S+\.(?:xlsx|docx|pdf|dxf|ifc|zip|csv|json|md))(?:\s|$|[;&|\n])"
+      r"|cat\s+<<[^\n]*?>>?\s*(?!/tmp/|/dev/null)['\"]?(?:[A-Za-z0-9_./-]+\.(?:xlsx|docx|pdf|dxf|ifc|zip|csv|json|md|txt|py)|(?:\S*/)?(?:output|submission)\S*)"
+      r"|(?:^|[;&|\n])\s*(?:echo|printf)\b[^\n]*?>>?\s*(?!/tmp/|/dev/null)['\"]?[A-Za-z0-9_./-]+\.(?:xlsx|docx|pdf|dxf|ifc|zip|csv|json|md)\b",
+      re.I,
+  )
+  _READONLY_BASH_TOOL_MISUSE_RE = re.compile(r"^\s*audit_deliverables(?:\s|$)", re.I)
+
+  async def _bash(
+      self, command: str, timeout_sec: int = 120, *, read_only: bool = False
+  ) -> str:
     if self._HARDLINE_BASH_BLOCK_RE.search(command or ""):
       return (
           "error: blocked by hardline safety floor — destructive root/workspace "
           "wipe command is forbidden. Clean only specific files or /tmp scratch paths."
       )
+    if read_only:
+      if self._READONLY_BASH_TOOL_MISUSE_RE.search(command or ""):
+        return (
+            "error: `audit_deliverables` is a structured tool call, NOT a bash "
+            "command. Call the `audit_deliverables` tool directly."
+        )
+      if self._READONLY_VERIFIER_MUTATION_RE.search(command or ""):
+        return (
+            "error: blocked in read-only verifier mode — NEVER create, move, "
+            "zip, or overwrite deliverable files outside /tmp. Inspect the "
+            "EXISTING deliverables under Candidate Deliverable Paths (unpack "
+            "or write temporary audit scripts strictly under /tmp) and report "
+            "concrete defects tagged [HARD_GATE_FAIL]/[EXPORT_DEFECT] so the "
+            "repair phase can fix them."
+        )
     self._invalidate_audit_cache()
     cap = int(self.session.limits.get("exec_timeout_sec") or 600)
     left = self.session.time_left()
