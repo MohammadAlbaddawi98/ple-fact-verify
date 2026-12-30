@@ -532,6 +532,46 @@ POINTER_VALUE_RE = re.compile(
     r"^(?:see\s+(?:table|fig(?:ure)?|section|clause|drawing|note|spec|sheet)|per\s+(?:table|spec|code|drawing|note|standard)|table\s+\d+(?:[.-]\d+)*|fig(?:ure)?\s+\d+(?:[.-]\d+)*|various|as\s+shown|tbd)$",
     re.I,
 )
+GOV_CASE_KEY_RE = re.compile(
+    r"^(?:governing|controlling)[_-]?(?:scenario|case|load[_-]?case|combo|combination)(?:[_-]?id)?$",
+    re.I,
+)
+UTIL_KEY_RE = re.compile(
+    r"^(?:max[_-]?)?(?:utilization|util|dcr|demand[_-]?capacity[_-]?ratio|unity[_-]?ratio|interaction[_-]?ratio|governing[_-]?ratio)(?:[_-]?(?:pct|percent))?$",
+    re.I,
+)
+CHECK_STATUS_KEY_RE = re.compile(
+    r"^(?:pass|passed|passes|compliant|is_compliant|feasible|admissible|check_status|check_result|hard_pass|all_pass)$",
+    re.I,
+)
+MARGIN_KEY_RE = re.compile(
+    r"^(?:min[_-]?)?(?:margin|reserve_margin|safety_margin|capacity_margin|headroom)(?:[_-][a-z0-9]+)?$",
+    re.I,
+)
+REVIEW_OR_LOG_RE = re.compile(
+    r"(?:review|finding|audit|exception|waiver|override|issue|defect|violation|deficienc|register|existing|baseline|old|archive|comment|markup|rfi|addend|changelog)",
+    re.I,
+)
+SCENARIO_UTIL_COL_RE = re.compile(
+    r"^([A-Za-z]{1,4}\d{1,3})[_-]?(?:dcr|util(?:ization)?|ratio|unity)$",
+    re.I,
+)
+FAIL_STATUS_TOKENS = frozenset({
+    "fail", "failed", "false", "no", "non-compliant", "noncompliant",
+    "violation", "exceeds", "infeasible", "ng", "not ok", "not_ok",
+})
+_ACTIVE_SRC_COUNT_SKIP_RE = re.compile(
+    r"(?:/|^)(?:90_archive|archive|archived|superseded|obsolete|cancelled|canceled|old|library|reference_codes?)(?:/|_|-|\b)|(?:superseded|cancelled|canceled|obsolete)",
+    re.I,
+)
+_ACTIVE_SRC_META_SKIP = frozenset({"readme.txt", "readme.md", "sha256sums", "task.md", "instruction.md"})
+n_active_src_docs = sum(
+    1
+    for _sp in (source_documents or ())
+    if os.path.basename(str(_sp or "")).lower() not in _ACTIVE_SRC_META_SKIP
+    and os.path.splitext(str(_sp or "").lower())[1] not in (".ply", ".keep")
+    and not _ACTIVE_SRC_COUNT_SKIP_RE.search(str(_sp or "").replace("\\", "/"))
+)
 GENERIC_VALUES = frozenset({
     "yes", "no", "true", "false", "ok", "pass", "fail", "none", "null", "n/a", "na",
 })
@@ -677,6 +717,10 @@ def audit_xlsx(path, label):
             id_col_key = None
             is_constraint_sheet = bool(CONSTRAINT_REG_RE.search(f"{label} {name}"))
             skip_item_sheet = bool(ITEM_SKIP_SHEET_RE.search(name))
+            _bn_xlsx = os.path.basename(str(label).rsplit("::", 1)[-1])
+            is_review_sheet = bool(is_constraint_sheet or REVIEW_OR_LOG_RE.search(f"{_bn_xlsx} {name}"))
+            design_viol_hits = []
+            gov_mismatch_hits = []
             data_rows = 0
             reg_text_start = len(text_parts)
             pair_iter = itertools.zip_longest(
@@ -803,6 +847,52 @@ def audit_xlsx(path, label):
                                 text_parts.append(str(vf))
                 if r_idx > header_row_idx and row_has_data:
                     data_rows += 1
+                    if not is_review_sheet and header_map:
+                        _row_gov_val = None
+                        _row_scen_utils = {}
+                        for _ci, _hdr_r in header_map.items():
+                            _vf_r = row_f[_ci - 1] if _ci - 1 < len(row_f or ()) else None
+                            _vv_r = row_v[_ci - 1] if _ci - 1 < len(row_v or ()) else None
+                            _ev_r = _vv_r if _vv_r is not None else _vf_r
+                            if _ev_r is None:
+                                continue
+                            _hl = _hdr_r.strip()
+                            if len(design_viol_hits) < 8:
+                                if CHECK_STATUS_KEY_RE.fullmatch(_hl):
+                                    if _ev_r is False or (isinstance(_ev_r, str) and _ev_r.strip().lower() in FAIL_STATUS_TOKENS):
+                                        design_viol_hits.append(f"{name}!R{r_idx} '{_hl}'={_ev_r!r}")
+                                elif UTIL_KEY_RE.fullmatch(_hl) and isinstance(_ev_r, (int, float)) and not isinstance(_ev_r, bool) and math.isfinite(_ev_r):
+                                    _ulim = 100.1 if _hl.lower().endswith(("pct", "percent")) else 1.001
+                                    if float(_ev_r) > _ulim:
+                                        design_viol_hits.append(f"{name}!R{r_idx} '{_hl}'={_ev_r:.4g}>{_ulim:g}")
+                                elif MARGIN_KEY_RE.fullmatch(_hl) and isinstance(_ev_r, (int, float)) and not isinstance(_ev_r, bool) and math.isfinite(_ev_r):
+                                    if float(_ev_r) < -1e-6:
+                                        design_viol_hits.append(f"{name}!R{r_idx} '{_hl}'={_ev_r:.4g}<0")
+                            if GOV_CASE_KEY_RE.fullmatch(_hl) and isinstance(_ev_r, str) and _ev_r.strip():
+                                _row_gov_val = _ev_r.strip()
+                            _msu = SCENARIO_UTIL_COL_RE.fullmatch(_hl)
+                            if _msu and isinstance(_ev_r, (int, float)) and not isinstance(_ev_r, bool) and math.isfinite(_ev_r) and 0.0 <= float(_ev_r) <= 100.0:
+                                _row_scen_utils[_msu.group(1).upper()] = float(_ev_r)
+                        if _row_gov_val and len(_row_scen_utils) >= 2 and len(gov_mismatch_hits) < 6:
+                            _gk = _row_gov_val.upper()
+                            if _gk in _row_scen_utils:
+                                _best_k, _best_v = max(_row_scen_utils.items(), key=lambda kv: kv[1])
+                                if _best_v > _row_scen_utils[_gk] + 0.005:
+                                    gov_mismatch_hits.append(
+                                        f"{name}!R{r_idx}: reported '{_row_gov_val}' ({_row_scen_utils[_gk]:.4g}) < max '{_best_k}' ({_best_v:.4g})"
+                                    )
+            if design_viol_hits:
+                add_warning(
+                    label,
+                    "DESIGN_CHECK_VIOLATION_WARNING",
+                    f"Design/check sheet '{name}' self-reports failing check(s), utilization > 1.0, or negative margin(s): {', '.join(design_viol_hits[:6])}. Satisfy 100% of hard physical constraints (margin >= 0) before finalizing.",
+                )
+            if gov_mismatch_hits:
+                add_warning(
+                    label,
+                    "GOVERNING_CASE_INCONSISTENCY_WARNING",
+                    f"Sheet '{name}' governing scenario/case does not match max utilization across all checked scenarios: {'; '.join(gov_mismatch_hits[:4])}. Recompute governing case as global argmax across ALL active load/operating scenarios.",
+                )
             sheet_data_rows[str(name).strip().lower()] = data_rows
             if not skip_item_sheet:
                 if id_col_idx is None:
@@ -839,6 +929,7 @@ def audit_xlsx(path, label):
                         blank_calc_cols.append(
                             f"{name}!'{hdr}' ({blank}/{data_rows} rows blank)"
                         )
+            _reg_min_rows = 40 if n_active_src_docs >= 5 else 15
             if (
                 is_constraint_sheet
                 and len(header_map) >= 3
@@ -852,12 +943,12 @@ def audit_xlsx(path, label):
             elif (
                 is_constraint_sheet
                 and len(header_map) >= 3
-                and 0 < data_rows < 15
+                and 0 < data_rows < _reg_min_rows
             ):
                 add_warning(
                     label,
                     "REGISTER_LOW_COVERAGE_WARNING",
-                    f"Register/compliance sheet '{name}' has only {data_rows} populated data row(s); verify EVERY governing constraint, code clause, catalog limit, and site/RFI finding used in your calculations is traced with verbatim source IDs (do not pad speculative rows).",
+                    f"Register/compliance sheet '{name}' has only {data_rows} populated data row(s) across {n_active_src_docs} active source doc(s); verify ALL 4 classes (physical hard limits, soft/cost targets, deliverable rules, and governing judgment overrides/exclusions) used in calculations are traced with verbatim source IDs (do not pad speculative rows).",
                 )
             if is_constraint_sheet and data_rows >= 3 and nickname_hits:
                 add_warning(
@@ -1303,6 +1394,83 @@ def _collect_json_template_placeholders(obj, hits, depth=0, loc="$"):
                 break
             _collect_json_template_placeholders(item, hits, depth + 1, f"{loc}[{i}]")
 
+def _extract_scenario_util(val, depth=0):
+    if depth > 2:
+        return None
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
+        fv = float(val)
+        return fv if 0.0 < fv <= 100.0 else None
+    if isinstance(val, dict):
+        best = None
+        for k, v in list(val.items())[:40]:
+            ks = str(k).strip()
+            if UTIL_KEY_RE.fullmatch(ks) and isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
+                fv = float(v)
+                if 0.0 < fv <= 100.0 and (best is None or fv > best):
+                    best = fv
+            elif isinstance(v, dict):
+                sub = _extract_scenario_util(v, depth + 1)
+                if sub is not None and (best is None or sub > best):
+                    best = sub
+        return best
+    return None
+
+def _check_json_design_consistency(obj, label, gov_hits, viol_hits, is_review=False, depth=0, loc="$"):
+    if depth > 5 or (len(gov_hits) >= 6 and len(viol_hits) >= 8):
+        return
+    if isinstance(obj, dict):
+        gov_val = None
+        gov_key = None
+        for k, v in list(obj.items())[:100]:
+            ks = str(k).strip()
+            if gov_val is None and GOV_CASE_KEY_RE.fullmatch(ks) and isinstance(v, str) and v.strip():
+                gov_val = v.strip()
+                gov_key = ks
+            if not is_review and len(viol_hits) < 8:
+                if CHECK_STATUS_KEY_RE.fullmatch(ks):
+                    if v is False or (isinstance(v, str) and v.strip().lower() in FAIL_STATUS_TOKENS):
+                        viol_hits.append(f"{loc}.{ks}={v!r}")
+                elif UTIL_KEY_RE.fullmatch(ks) and isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
+                    ulim = 100.1 if ks.lower().endswith(("pct", "percent")) else 1.001
+                    if float(v) > ulim:
+                        viol_hits.append(f"{loc}.{ks}={float(v):.4g}>{ulim:g}")
+                elif MARGIN_KEY_RE.fullmatch(ks) and isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
+                    if float(v) < -1e-6:
+                        viol_hits.append(f"{loc}.{ks}={float(v):.4g}<0")
+        if gov_val and len(gov_hits) < 6:
+            scen_maps = []
+            for sk in ("scenarios", "cases", "load_cases", "by_scenario", "scenario_checks", "scenario_results", "utilization_by_scenario", "dcr_by_scenario", "checks"):
+                sv = obj.get(sk)
+                if isinstance(sv, dict) and len(sv) >= 2:
+                    scen_maps.append(sv)
+            if not scen_maps and len(obj) >= 3:
+                scen_maps.append(obj)
+            for sm in scen_maps:
+                utils = {}
+                for mk, mv in list(sm.items())[:60]:
+                    mks = str(mk).strip()
+                    if mks == gov_key:
+                        continue
+                    u = _extract_scenario_util(mv)
+                    if u is not None:
+                        utils[mks.upper()] = (mks, u)
+                g_up = gov_val.upper()
+                if len(utils) >= 2 and g_up in utils:
+                    best_up, (best_raw, best_u) = max(utils.items(), key=lambda kv: kv[1][1])
+                    rep_u = utils[g_up][1]
+                    if best_u > rep_u + 0.005:
+                        gov_hits.append(
+                            f"{loc}.{gov_key}='{gov_val}' ({rep_u:.4g}) < max '{best_raw}' ({best_u:.4g})"
+                        )
+                        break
+        for k, v in list(obj.items())[:100]:
+            if isinstance(v, (dict, list)):
+                _check_json_design_consistency(v, label, gov_hits, viol_hits, is_review=is_review, depth=depth + 1, loc=f"{loc}.{k}")
+    elif isinstance(obj, list):
+        for i, item in enumerate(obj[:60]):
+            if isinstance(item, (dict, list)):
+                _check_json_design_consistency(item, label, gov_hits, viol_hits, is_review=is_review, depth=depth + 1, loc=f"{loc}[{i}]")
+
 def audit_json(path, label):
     try:
         with open(path, "r", encoding="utf-8") as fh:
@@ -1386,6 +1554,28 @@ def audit_json(path, label):
                 "JSON_TEMPLATE_PLACEHOLDER",
                 f"Unfilled template placeholder(s) remain in JSON: {tmpl_hits[:8]}",
             )
+        gov_hits = []
+        viol_hits = []
+        _bn_json = os.path.basename(str(label).rsplit("::", 1)[-1])
+        _check_json_design_consistency(
+            parsed,
+            label,
+            gov_hits,
+            viol_hits,
+            is_review=bool(REVIEW_OR_LOG_RE.search(_bn_json)),
+        )
+        if gov_hits:
+            add_warning(
+                label,
+                "GOVERNING_CASE_INCONSISTENCY_WARNING",
+                f"JSON governing scenario/case does not match max utilization across all checked scenarios: {'; '.join(gov_hits[:4])}. Recompute governing case as global argmax across ALL active load/operating scenarios.",
+            )
+        if viol_hits:
+            add_warning(
+                label,
+                "DESIGN_CHECK_VIOLATION_WARNING",
+                f"JSON deliverable self-reports failing check(s), utilization > 1.0, or negative margin(s): {', '.join(viol_hits[:6])}. Satisfy 100% of hard physical constraints (margin >= 0) before finalizing.",
+            )
         return {"valid": True}
     except Exception as exc:
         add_defect(label, "INVALID_JSON", f"JSON parse error: {exc}")
@@ -1414,9 +1604,15 @@ def audit_csv(path, label):
             reg_src_rows = 0
             scope_vals_by_col = {}
             is_constraint_csv = bool(CONSTRAINT_REG_RE.search(label))
+            _bn_csv = os.path.basename(str(label).rsplit("::", 1)[-1])
+            is_review_csv = bool(is_constraint_csv or REVIEW_OR_LOG_RE.search(_bn_csv))
+            design_viol_hits = []
+            gov_mismatch_hits = []
             for r_idx, row in enumerate(rows[1:], 2):
                 if any(str(cell or "").strip() != "" for cell in row):
                     data_rows += 1
+                    _csv_gov = None
+                    _csv_scens = {}
                     for c_idx, cell in enumerate(row):
                         cs = str(cell or "").strip()
                         if cs:
@@ -1426,6 +1622,36 @@ def audit_csv(path, label):
                                 TEMPLATE_ANGLE_RE.search(cs) or TEMPLATE_CHOICE_RE.fullmatch(cs)
                             ):
                                 tmpl_hits.append(f"R{r_idx}C{c_idx + 1}={cs[:60]}")
+                            if not is_review_csv and c_idx in headers:
+                                _ch = headers[c_idx].strip()
+                                if len(design_viol_hits) < 8:
+                                    if CHECK_STATUS_KEY_RE.fullmatch(_ch) and cs.lower() in FAIL_STATUS_TOKENS:
+                                        design_viol_hits.append(f"R{r_idx} '{_ch}'='{cs}'")
+                                    elif UTIL_KEY_RE.fullmatch(_ch):
+                                        try:
+                                            _fv = float(cs.rstrip("%"))
+                                            _ulim = 100.1 if (_ch.lower().endswith(("pct", "percent")) or cs.endswith("%")) else 1.001
+                                            if math.isfinite(_fv) and _fv > _ulim:
+                                                design_viol_hits.append(f"R{r_idx} '{_ch}'={_fv:.4g}>{_ulim:g}")
+                                        except ValueError:
+                                            pass
+                                    elif MARGIN_KEY_RE.fullmatch(_ch):
+                                        try:
+                                            _fv = float(cs)
+                                            if math.isfinite(_fv) and _fv < -1e-6:
+                                                design_viol_hits.append(f"R{r_idx} '{_ch}'={_fv:.4g}<0")
+                                        except ValueError:
+                                            pass
+                                if GOV_CASE_KEY_RE.fullmatch(_ch):
+                                    _csv_gov = cs
+                                _msu = SCENARIO_UTIL_COL_RE.fullmatch(_ch)
+                                if _msu:
+                                    try:
+                                        _fv = float(cs.rstrip("%"))
+                                        if math.isfinite(_fv) and 0.0 <= _fv <= 100.0:
+                                            _csv_scens[_msu.group(1).upper()] = _fv
+                                    except ValueError:
+                                        pass
                             if is_constraint_csv and c_idx in headers and not OPTIONAL_COL_RE.search(headers[c_idx]):
                                 hdr_c = headers[c_idx]
                                 if SOURCE_DOC_COL_RE.search(hdr_c):
@@ -1437,6 +1663,24 @@ def audit_csv(path, label):
                                     pointer_hits.append(f"R{r_idx}C{c_idx + 1}='{cs}'")
                                 if SCOPE_COL_RE.fullmatch(hdr_c.strip()):
                                     scope_vals_by_col.setdefault(hdr_c.strip(), []).append(cs)
+                    if _csv_gov and len(_csv_scens) >= 2 and len(gov_mismatch_hits) < 6:
+                        _gk = _csv_gov.upper()
+                        if _gk in _csv_scens:
+                            _bk, _bv = max(_csv_scens.items(), key=lambda kv: kv[1])
+                            if _bv > _csv_scens[_gk] + 0.005:
+                                gov_mismatch_hits.append(f"R{r_idx}: reported '{_csv_gov}' ({_csv_scens[_gk]:.4g}) < max '{_bk}' ({_bv:.4g})")
+            if design_viol_hits:
+                add_warning(
+                    label,
+                    "DESIGN_CHECK_VIOLATION_WARNING",
+                    f"CSV deliverable self-reports failing check(s), utilization > 1.0, or negative margin(s): {', '.join(design_viol_hits[:6])}. Satisfy 100% of hard physical constraints (margin >= 0) before finalizing.",
+                )
+            if gov_mismatch_hits:
+                add_warning(
+                    label,
+                    "GOVERNING_CASE_INCONSISTENCY_WARNING",
+                    f"CSV governing scenario/case does not match max utilization across all checked scenarios: {'; '.join(gov_mismatch_hits[:4])}. Recompute governing case as global argmax across ALL active load/operating scenarios.",
+                )
             if tmpl_hits:
                 add_defect(label, "CSV_TEMPLATE_PLACEHOLDER", f"Unfilled template placeholder(s) remain: {tmpl_hits[:8]}")
             if REGISTER_NAME_RE.search(label) and data_rows >= 5 and len(headers) >= 3:
@@ -1453,15 +1697,16 @@ def audit_csv(path, label):
                         "CSV_REGISTER_BLANK_COLUMN",
                         f"Register/schedule column(s) >=80% blank (check for shifted columns or omitted fields): {blank_cols[:6]}",
                     )
+            _reg_min_rows_csv = 40 if n_active_src_docs >= 5 else 15
             if (
                 is_constraint_csv
                 and len(headers) >= 3
-                and 0 < data_rows < 15
+                and 0 < data_rows < _reg_min_rows_csv
             ):
                 add_warning(
                     label,
                     "REGISTER_LOW_COVERAGE_WARNING",
-                    f"Register/compliance sheet '{os.path.basename(label)}' has only {data_rows} populated data row(s); verify EVERY governing constraint, code clause, catalog limit, and site/RFI finding used in your calculations is traced with verbatim source IDs (do not pad speculative rows).",
+                    f"Register/compliance sheet '{os.path.basename(label)}' has only {data_rows} populated data row(s) across {n_active_src_docs} active source doc(s); verify ALL 4 classes (physical hard limits, soft/cost targets, deliverable rules, and governing judgment overrides/exclusions) used in calculations are traced with verbatim source IDs (do not pad speculative rows).",
                 )
             if is_constraint_csv and data_rows >= 3 and nickname_hits:
                 add_warning(
@@ -4321,6 +4566,8 @@ ACTIONABLE_WARNING_CODES: frozenset[str] = frozenset({
     "STRAY_SCRATCH_FILE_WARNING",
     "DXF_TITLE_BLOCK_SHEET_WARNING",
     "IFC_UTILITY_CROSSES_BUILDING_WARNING",
+    "GOVERNING_CASE_INCONSISTENCY_WARNING",
+    "DESIGN_CHECK_VIOLATION_WARNING",
 })
 
 
