@@ -116,8 +116,8 @@ _SOLVER_TIPS: dict[str, str] = {
         "shoring & est. via `engineering_check(civil_datum_geotech|hydraulics_shoring|cost_lcc_reconcile)`."
     ),
     "cad_bim": (
-        "- CAD/BIM: verify 3D clearances, continuity, units, and transforms on "
-        "reopened IFC/DXF via `engineering_check(cad_clearance_continuity)`."
+        "- CAD/BIM: verify 3D clearances, end-to-end feed-entry & terminal reach, "
+        "continuity, units, and transforms on reopened IFC/DXF via `engineering_check(cad_clearance_continuity)`."
     ),
     "review_mcp": (
         "- Review/MCP: inspect MCP apps (mail, calendar, notes/wiki, trackers) — "
@@ -147,8 +147,8 @@ _VERIFIER_TIPS: dict[str, str] = {
         "shoring & est. via `engineering_check(civil_datum_geotech|hydraulics_shoring|cost_lcc_reconcile)`."
     ),
     "cad_bim": (
-        "- CAD/BIM: reopen IFC/DXF and verify clearances, clashes, units & "
-        "continuity via `engineering_check(cad_clearance_continuity)`."
+        "- CAD/BIM: reopen IFC/DXF and verify clearances, clashes, exact project "
+        "service-entry/terminal reach, units & continuity via `engineering_check(cad_clearance_continuity)`."
     ),
     "review_mcp": (
         "- Review/MCP: confirm MCP correspondence/records were checked, summary "

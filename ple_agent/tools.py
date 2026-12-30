@@ -708,16 +708,24 @@ class ToolExecutor:
         parts = []
         hdr_cap_default = 6 if len(sheets) > 6 else 10
         jtypes = sheets.get("_json_key_types") if isinstance(sheets.get("_json_key_types"), dict) else {}
+        jnreq = sheets.get("_json_nested_required_keys") if isinstance(sheets.get("_json_nested_required_keys"), dict) else {}
         for sname, hdrs in list(sheets.items())[:16]:
-          if sname in ("_json_key_types", "_json_nested_dict_keys"):
+          if sname in ("_json_key_types", "_json_nested_dict_keys", "_json_nested_required_keys"):
             continue
           if isinstance(hdrs, list) and hdrs:
             cap = 16 if sname == "_json_keys" else hdr_cap_default
             if sname == "_json_keys":
-              fmt_keys = [
-                  f"{h}({jtypes[str(h)]})" if str(h) in jtypes else str(h)
-                  for h in hdrs[:cap]
-              ]
+              fmt_keys = []
+              for h in hdrs[:cap]:
+                hs = str(h)
+                if hs in jnreq and isinstance(jnreq[hs], list) and jnreq[hs]:
+                  sub = ",".join(str(x) for x in jnreq[hs][:8])
+                  more = ",..." if len(jnreq[hs]) > 8 else ""
+                  fmt_keys.append(f"{hs}(dict:{sub}{more})")
+                elif hs in jtypes:
+                  fmt_keys.append(f"{hs}({jtypes[hs]})")
+                else:
+                  fmt_keys.append(hs)
               parts.append(f"{sname}: [{', '.join(fmt_keys)}]")
             else:
               parts.append(f"{sname}: [{', '.join(str(h) for h in hdrs[:cap])}]")

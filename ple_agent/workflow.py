@@ -15,6 +15,7 @@ import json
 import re
 from typing import Any
 
+import openai
 import taskbridge
 
 from ple_agent import experts, prompts
@@ -444,14 +445,22 @@ class WorkflowRunner:
     )
 
     solver_tools = self.tools.solver_tools(include_state_tools=use_structured)
-    summary = await self._run_loop(
-        work_messages,
-        solver_tools,
-        reserve_sec=solver_reserve,
-        role="solver",
-        read_only=False,
-        update_final=True,
-    )
+    api_interrupted_note = ""
+    try:
+      summary = await self._run_loop(
+          work_messages,
+          solver_tools,
+          reserve_sec=solver_reserve,
+          role="solver",
+          read_only=False,
+          update_final=True,
+      )
+    except openai.APIError as exc:
+      if self.client.total_calls == 0:
+        raise
+      api_interrupted_note = f"Model API interrupted during solver phase after {self.client.total_calls} call(s): {str(exc)[:200]}"
+      await self.session.log(f"graceful post-work recovery: {api_interrupted_note}")
+      summary = self.session.final_message or ""
 
     # Always run zero-token deterministic audit if deliverables exist.
     audit_report, audit_summary = await self.tools.run_audit()
@@ -462,7 +471,9 @@ class WorkflowRunner:
     # prefix is still hot, BEFORE launching the cold Fresh Blind Verifier.
     # Pure Fact-Ledger/revision conflicts still route directly to Blind Verifier.
     if (
-        verify_enabled
+        not api_interrupted_note
+        and not self._token_budget_exhausted(reserve_tokens=2_000_000)
+        and verify_enabled
         and not audit_report.get("ok")
         and self.config.max_repair_rounds > 0
         and self._has_time_for(solver_reserve + 90.0)
@@ -494,15 +505,20 @@ class WorkflowRunner:
                 " updated factual summary."
             ),
         })
-        ef_summary = await self._run_loop(
-            work_messages,
-            solver_tools,
-            reserve_sec=solver_reserve,
-            role="repair",
-            read_only=False,
-            update_final=True,
-            max_turns=12,
-        )
+        try:
+          ef_summary = await self._run_loop(
+              work_messages,
+              solver_tools,
+              reserve_sec=solver_reserve,
+              role="repair",
+              read_only=False,
+              update_final=True,
+              max_turns=12,
+          )
+        except openai.APIError as exc:
+          api_interrupted_note = f"Model API interrupted during pre-verify export-fix: {str(exc)[:200]}"
+          await self.session.log(f"graceful post-work recovery: {api_interrupted_note}")
+          ef_summary = ""
         post_ef_audit, post_ef_summary = await self.tools.run_audit()
         post_ef_hard = list(post_ef_audit.get("hard_defects") or [])
         post_ef_paths = self._resolved_candidate_paths()
@@ -531,7 +547,9 @@ class WorkflowRunner:
     # (e.g., stale XLSX cache, corrupt ZIP, missing deliverable) and time allows,
     # feed that concrete export error back for 1 clean fix.
     if (
-        not verify_enabled
+        not api_interrupted_note
+        and not self._token_budget_exhausted(reserve_tokens=2_000_000)
+        and not verify_enabled
         and not audit_report.get("ok")
         and self.config.max_repair_rounds > 0
         and self._has_time_for(self.finish_margin + 60.0)
@@ -544,28 +562,48 @@ class WorkflowRunner:
               " and reply with your updated factual summary."
           ),
       })
-      summary = (
-          await self._run_loop(
-              work_messages,
-              solver_tools,
-              reserve_sec=self.finish_margin,
-              role="repair",
-              read_only=False,
-              update_final=True,
-          )
-          or summary
-      )
+      try:
+        summary = (
+            await self._run_loop(
+                work_messages,
+                solver_tools,
+                reserve_sec=self.finish_margin,
+                role="repair",
+                read_only=False,
+                update_final=True,
+            )
+            or summary
+        )
+      except openai.APIError as exc:
+        api_interrupted_note = f"Model API interrupted during export-fix: {str(exc)[:200]}"
+        await self.session.log(f"graceful post-work recovery: {api_interrupted_note}")
       audit_report, audit_summary = await self.tools.run_audit()
 
-    if verify_enabled and self.config.max_repair_rounds > 0:
-      summary = await self._verify_and_repair(
-          work_messages, solver_tools, summary, audit_report, audit_summary
-      )
+    if (
+        not api_interrupted_note
+        and not self._token_budget_exhausted(reserve_tokens=2_000_000)
+        and verify_enabled
+        and self.config.max_repair_rounds > 0
+    ):
+      try:
+        summary = await self._verify_and_repair(
+            work_messages, solver_tools, summary, audit_report, audit_summary
+        )
+      except openai.APIError as exc:
+        api_interrupted_note = f"Model API interrupted during verify/repair: {str(exc)[:200]}"
+        await self.session.log(f"graceful post-work recovery: {api_interrupted_note}")
 
     final_audit, _ = await self.tools.run_audit()
-    return await self._apply_factual_delivery_guard(
+    out_summary = await self._apply_factual_delivery_guard(
         summary or self.session.final_message, final_audit
     )
+    if api_interrupted_note:
+      out_summary = f"{out_summary}\n\nNote: {api_interrupted_note}".strip()
+    return out_summary
+
+  def _token_budget_exhausted(self, reserve_tokens: int = 0) -> bool:
+    used = self.client.total_input_tokens + self.client.total_output_tokens
+    return used >= max(0, self.config.max_total_tokens - reserve_tokens)
 
   def _has_time_for(self, needed_sec: float) -> bool:
     left = self.session.time_left()
@@ -691,7 +729,7 @@ class WorkflowRunner:
         1 if self.config.mode == "simple_review" else self.config.max_repair_rounds
     )
     for round_idx in range(max_rounds):
-      if not self._has_time_for(self.finish_margin + 150.0):
+      if not self._has_time_for(self.finish_margin + 150.0) or self._token_budget_exhausted(reserve_tokens=2_000_000):
         break
       self.state.reset_verifier_defects()
       verify_reserve = (
@@ -885,15 +923,21 @@ class WorkflowRunner:
           audit_section=f"## Latest Deterministic Export Audit\n{repair_audit_summary}",
       )
       work_messages.append({"role": "user", "content": repair_msg})
-      new_summary = await self._run_loop(
-          work_messages,
-          solver_tools,
-          reserve_sec=self.finish_margin,
-          role="repair",
-          read_only=False,
-          update_final=True,
-          max_turns=self.config.max_repair_turns,
-      )
+      repair_api_err = False
+      try:
+        new_summary = await self._run_loop(
+            work_messages,
+            solver_tools,
+            reserve_sec=self.finish_margin,
+            role="repair",
+            read_only=False,
+            update_final=True,
+            max_turns=self.config.max_repair_turns,
+        )
+      except openai.APIError as exc:
+        repair_api_err = True
+        new_summary = ""
+        await self.session.log(f"repair API error (checking rollback): {str(exc)[:200]}")
       post_audit, post_audit_summary = await self.tools.run_audit()
       post_hard = list(post_audit.get("hard_defects") or [])
       post_paths = self._resolved_candidate_paths()
@@ -924,6 +968,8 @@ class WorkflowRunner:
       if self.state.candidate_deliverable_paths():
         await self.tools.take_snapshot(f"post_repair_{round_idx + 1}")
         last_accepted_snap = self.state.snapshots[-1]
+      if repair_api_err:
+        break
 
       # Convergence-gated deterministic export-fix loop: allow up to 2 surgical
       # passes ONLY while hard export/IFC/PDF/XLSX defects strictly decrease
@@ -1012,6 +1058,14 @@ class WorkflowRunner:
       if left is not None and left < reserve_sec:
         return await self._wrap_up(
             messages, tools, role=role, reason="Time for this phase is up.", update_final=update_final
+        )
+      if self._token_budget_exhausted():
+        return await self._wrap_up(
+            messages,
+            tools,
+            role=role,
+            reason="Cumulative token budget approaching Stage 2 limit.",
+            update_final=update_final,
         )
       if turns >= turn_limit:
         return await self._wrap_up(

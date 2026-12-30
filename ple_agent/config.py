@@ -6,7 +6,7 @@ import dataclasses
 import os
 
 VALID_MODES = ("single", "simple_review", "fact_verify")
-VALID_EFFORTS = ("default", "low", "medium", "high", "max")
+VALID_EFFORTS = ("default", "low", "medium", "high", "xhigh", "max")
 
 
 def _int_env(name: str, default: int, minimum: int, maximum: int) -> int:
@@ -38,6 +38,7 @@ class Config:
   reasoning_effort: str
   max_output_tokens: int
   compact_at_tokens: int
+  max_total_tokens: int
   max_repair_rounds: int
   verify_min_budget_sec: int
   blind_spec_first: bool
@@ -67,17 +68,17 @@ class Config:
     effort = os.environ.get("REASONING_EFFORT", "default").strip().lower()
     if effort not in VALID_EFFORTS:
       effort = "default"
-    # Gemini 4 caps output tokens at 65,536 (docs/models.md).
+    # Gemini 4 and Gemini Helium cap output tokens at 65,536 (docs/models.md).
     max_out_cap = 65536 if "gemini" in model_low else 128000
-    default_max_out = (
-        65536
-        if any(k in model_low for k in ("gemini-4", "gemini-3.8", "gemini-3"))
-        else 32000
+    is_large_gemini = any(
+        k in model_low
+        for k in ("gemini-4", "gemini-helium", "gemini-3.8", "gemini-3")
     )
+    default_max_out = 65536 if is_large_gemini else 32000
     max_output_tokens = _int_env("MAX_OUTPUT_TOKENS", default_max_out, 1024, max_out_cap)
     if "gpt-oss" in model_low:
       default_compact = 90000
-    elif any(k in model_low for k in ("gemini-4", "gemini-3.8", "gemini-3")):
+    elif is_large_gemini:
       default_compact = 780000
     elif "claude" in model_low:
       default_compact = 450000
@@ -91,6 +92,7 @@ class Config:
         reasoning_effort=effort,
         max_output_tokens=max_output_tokens,
         compact_at_tokens=_int_env("COMPACT_AT_TOKENS", default_compact, 16000, 900000),
+        max_total_tokens=_int_env("MAX_TOTAL_TOKENS", 92_000_000, 100_000, 200_000_000),
         max_repair_rounds=_int_env("MAX_REPAIR_ROUNDS", 2, 0, 5),
         verify_min_budget_sec=_int_env("VERIFY_MIN_BUDGET_SEC", 900, 0, 7200),
         blind_spec_first=_bool_env("BLIND_SPEC_FIRST", True),
@@ -124,6 +126,13 @@ class Config:
     low = self.model_name.lower()
     return any(k in low for k in ("claude", "gemini", "glm", "gpt", "deepseek"))
 
+  @property
+  def supports_xhigh_gemini(self) -> bool:
+    low = self.model_name.lower()
+    return any(
+        k in low for k in ("gemini-4-neon", "gemini-4-hydrogen", "gemini-helium")
+    )
+
   def effort_for_role(self, role: str) -> str | None:
     """Returns reasoning_effort value to send, or None to defer to gateway max."""
     if (
@@ -134,10 +143,12 @@ class Config:
       return "medium"
     if self.reasoning_effort == "default":
       # Omitting reasoning_effort lets the evaluation gateway / kit model_proxy
-      # inject each model's maximum (`high` on Gemini 4 & gpt-oss, `max` on
-      # Claude Opus 5.5 & GLM 5.2; omitted for Gemma/Llama).
+      # inject each model's maximum (`xhigh` on Gemini 4 Neon/Hydrogen/Helium,
+      # `high` on Argon/Carbon/gpt-oss, `max` on Claude Opus 5.5 & GLM 5.2).
       return None
-    # Gemini 4 refuses `max` on OpenAI-compatible routes; clamp to `high`.
-    if self.is_gemini and self.reasoning_effort == "max":
-      return "high"
+    if self.is_gemini:
+      if self.reasoning_effort == "max":
+        return "xhigh" if self.supports_xhigh_gemini else "high"
+      if self.reasoning_effort == "xhigh" and not self.supports_xhigh_gemini:
+        return "high"
     return self.reasoning_effort

@@ -290,6 +290,26 @@ for _prio, tpath, bn_low, ext, is_strict in _tmpl_candidates:
                 ]
                 if nested_obj_keys:
                     sheets["_json_nested_dict_keys"] = nested_obj_keys
+                nested_req_keys = {}
+                for k, v in top_items:
+                    if not (
+                        isinstance(v, dict)
+                        and 2 <= len(v) <= 40
+                        and all(isinstance(cv, dict) for cv in v.values())
+                    ):
+                        continue
+                    ckeys = [str(ck) for ck in v.keys()]
+                    if all(
+                        ck
+                        and not any(
+                            tok in ck.lower()
+                            for tok in ("<", ">", "{", "}", "example", "sample", "placeholder", "your_")
+                        )
+                        for ck in ckeys
+                    ):
+                        nested_req_keys[str(k)] = ckeys
+                if nested_req_keys:
+                    sheets["_json_nested_required_keys"] = nested_req_keys
     except Exception:
         continue
     if sheets:
@@ -1335,6 +1355,22 @@ def audit_json(path, label):
                                     "JSON_TEMPLATE_TYPE_MISMATCH",
                                     f"Key '{nk}' entries must be JSON objects (dict) per template; non-object entries: {bad_children[:6]}",
                                 )
+                nested_req_keys = contract["sheets"].get("_json_nested_required_keys")
+                if contract.get("strict") and isinstance(nested_req_keys, dict):
+                    for nk, req_children in nested_req_keys.items():
+                        if not isinstance(parsed.get(nk), dict) or not isinstance(req_children, list):
+                            continue
+                        missing_children = [
+                            str(ck)
+                            for ck in req_children
+                            if str(ck) not in parsed[nk] or not isinstance(parsed[nk].get(str(ck)), dict)
+                        ]
+                        if missing_children:
+                            add_defect(
+                                label,
+                                "JSON_TEMPLATE_MISSING_NESTED_KEY",
+                                f"Strict template key '{nk}' is missing required object sub-key(s): {missing_children[:10]}",
+                            )
         tmpl_hits = []
         _collect_json_template_placeholders(parsed, tmpl_hits)
         if tmpl_hits:
@@ -2472,6 +2508,126 @@ _emit({"ran": True, "info": info, "defects": defects, "warnings": warnings, "geo
                         "IFC_MEP_DISCONNECTED_NETWORK_WARNING",
                         f"MEP service network(s) split into multiple disconnected components (>0.50 m gap — verify continuous feed from service entry to every served row/equipment, ignoring legitimately separate supply/return loops): {', '.join(disconnected_svcs[:4])}",
                     )
+                svc_extents = {}
+                for svc_key, grp in service_groups.items():
+                    if not grp:
+                        continue
+                    svc_extents[svc_key] = {
+                        "count": len(grp),
+                        "min_m": [
+                            round(min(g[3] for g in grp), 3),
+                            round(min(g[4] for g in grp), 3),
+                            round(min(g[5] for g in grp), 3),
+                        ],
+                        "max_m": [
+                            round(max(g[6] for g in grp), 3),
+                            round(max(g[7] for g in grp), 3),
+                            round(max(g[8] for g in grp), 3),
+                        ],
+                    }
+                if svc_extents:
+                    info["mep_service_extents"] = svc_extents
+                    # Cross-check declared service-entry/feed coordinates from nearby
+                    # project JSON specs (schema-agnostic, scene-bounded, unit-safe).
+                    try:
+                        search_roots = []
+                        pdir = os.path.dirname(os.path.abspath(path))
+                        for cand_r in (pdir, os.path.dirname(pdir), workdir):
+                            if cand_r and os.path.isdir(cand_r) and cand_r not in search_roots:
+                                search_roots.append(cand_r)
+                        declared_entries = []
+                        seen_jf = set()
+                        for sr in search_roots:
+                            for r_dir, d_names, f_names in os.walk(sr):
+                                d_names[:] = [d for d in d_names if d not in (".git", "node_modules", "__pycache__", "output", "outputs", "submission")]
+                                rel_d = os.path.relpath(r_dir, sr)
+                                if rel_d != "." and rel_d.count(os.sep) >= 3:
+                                    d_names[:] = []
+                                for fn in f_names:
+                                    if not fn.lower().endswith(".json"):
+                                        continue
+                                    jf = os.path.join(r_dir, fn)
+                                    if jf in seen_jf:
+                                        continue
+                                    seen_jf.add(jf)
+                                    try:
+                                        if os.path.getsize(jf) > 262144:
+                                            continue
+                                        with open(jf, "r", encoding="utf-8", errors="replace") as jfh:
+                                            jobj = json.load(jfh)
+                                    except Exception:
+                                        continue
+                                    def _scan_entries(node, depth=0, default_reach=2.5):
+                                        if depth > 4 or len(declared_entries) >= 16:
+                                            return
+                                        if isinstance(node, dict):
+                                            reach_m = default_reach
+                                            for rk in ("reach_mm", "entry_reach_mm", "service_entry_reach_mm"):
+                                                if isinstance(node.get(rk), (int, float)) and node[rk] > 0:
+                                                    reach_m = float(node[rk]) / 1000.0
+                                            for rk in ("reach_m", "entry_reach_m"):
+                                                if isinstance(node.get(rk), (int, float)) and node[rk] > 0:
+                                                    reach_m = float(node[rk])
+                                            for ek in ("service_entries", "service_entry", "feed_points", "entry_points", "riser_entries"):
+                                                ev = node.get(ek)
+                                                if isinstance(ev, dict):
+                                                    for sname, pt in ev.items():
+                                                        xy = None
+                                                        if isinstance(pt, (list, tuple)) and len(pt) >= 2 and all(isinstance(v, (int, float)) for v in pt[:2]):
+                                                            xy = (float(pt[0]), float(pt[1]))
+                                                        elif isinstance(pt, dict) and isinstance(pt.get("x"), (int, float)) and isinstance(pt.get("y"), (int, float)):
+                                                            xy = (float(pt["x"]), float(pt["y"]))
+                                                        if xy is not None:
+                                                            declared_entries.append((str(sname), xy[0], xy[1], reach_m, os.path.basename(jf)))
+                                            for v in node.values():
+                                                if isinstance(v, (dict, list)):
+                                                    _scan_entries(v, depth + 1, reach_m)
+                                        elif isinstance(node, list):
+                                            for item in node[:20]:
+                                                if isinstance(item, dict):
+                                                    _scan_entries(item, depth + 1, default_reach)
+                                    _scan_entries(jobj)
+                        if declared_entries and all_geom_boxes:
+                            sc_x0 = min(b[0] for b in all_geom_boxes)
+                            sc_y0 = min(b[1] for b in all_geom_boxes)
+                            sc_x1 = max(b[3] for b in all_geom_boxes)
+                            sc_y1 = max(b[4] for b in all_geom_boxes)
+                            sc_span = max(abs(sc_x0), abs(sc_y0), abs(sc_x1), abs(sc_y1), 1.0)
+                            unfed = []
+                            for sname, ex_raw, ey_raw, reach_m, src_fn in declared_entries:
+                                scale = 0.001 if (max(abs(ex_raw), abs(ey_raw)) > max(200.0, sc_span * 5.0)) else 1.0
+                                ex, ey = ex_raw * scale, ey_raw * scale
+                                # Only validate entries that fall within 10 m of the exported IFC scene bbox
+                                if not (sc_x0 - 10.0 <= ex <= sc_x1 + 10.0 and sc_y0 - 10.0 <= ey <= sc_y1 + 10.0):
+                                    continue
+                                sn_low = sname.lower().replace("-", "_").replace(" ", "_")
+                                matched_segs = []
+                                for sk, grp in service_groups.items():
+                                    sk_low = sk.lower().replace("-", "_").replace(" ", "_")
+                                    if sn_low in sk_low or any(
+                                        (tok in sn_low and tok in sk_low)
+                                        for tok in ("busway", "cable", "conduit", "pipe", "water", "duct", "hvac", "chilled", "power", "fiber")
+                                    ):
+                                        matched_segs.extend(grp)
+                                if not matched_segs:
+                                    continue
+                                min_d = min(
+                                    math.hypot(max(0.0, g[3] - ex, ex - g[6]), max(0.0, g[4] - ey, ey - g[7]))
+                                    for g in matched_segs
+                                )
+                                if min_d > reach_m:
+                                    unfed.append(
+                                        f"{sname} entry ({ex:.2f}m, {ey:.2f}m) from {src_fn}: nearest exported segment is {min_d:.2f}m away (limit {reach_m:.2f}m)"
+                                    )
+                            if unfed:
+                                add_warning(
+                                    label,
+                                    "IFC_MEP_UNFED_SERVICE_WARNING",
+                                    "Exported MEP service(s) do not reach declared service entry / feed coordinates: "
+                                    + "; ".join(unfed[:4]),
+                                )
+                    except Exception:
+                        pass
         for ws in psv_jsons:
             try:
                 parsed_prop = json.loads(ws)
@@ -3919,6 +4075,25 @@ def audit_ifc_bytes_locally(data: bytes, label: str) -> dict[str, Any]:
               "IFC_MEP_DISCONNECTED_NETWORK_WARNING",
               f"MEP service network(s) split into multiple disconnected components (>0.50 m gap — verify continuous feed from service entry to every served row/equipment, ignoring legitimately separate supply/return loops): {', '.join(disconnected_svcs[:4])}",
           )
+        svc_extents: dict[str, Any] = {}
+        for svc_key, grp in service_groups.items():
+          if not grp:
+            continue
+          svc_extents[svc_key] = {
+              "count": len(grp),
+              "min_m": [
+                  round(min(g[3] for g in grp), 3),
+                  round(min(g[4] for g in grp), 3),
+                  round(min(g[5] for g in grp), 3),
+              ],
+              "max_m": [
+                  round(max(g[6] for g in grp), 3),
+                  round(max(g[7] for g in grp), 3),
+                  round(max(g[8] for g in grp), 3),
+              ],
+          }
+        if svc_extents:
+          details["mep_service_extents"] = svc_extents
     except ImportError:
       pass
     except Exception as g_top_exc:  # pylint: disable=broad-exception-caught
@@ -4121,6 +4296,7 @@ ACTIONABLE_WARNING_CODES: frozenset[str] = frozenset({
     "STUB_BASIS_WARNING",
     "IFC_MEP_DISCONNECTED_NETWORK_WARNING",
     "IFC_MEP_ISOLATED_SEGMENT_WARNING",
+    "IFC_MEP_UNFED_SERVICE_WARNING",
     "IFC_CORRIDOR_ROUND_CAP_OVERLAP",
     "XLSX_BLANK_CALC_COLUMN_WARNING",
     "XLSX_PARTIAL_ITEM_COVERAGE_WARNING",
@@ -4141,6 +4317,15 @@ def format_audit_summary(report: dict[str, Any]) -> str:
     if info.get("exists"):
       size = info.get("size", info.get("file_count", "?"))
       lines.append(f"  FILE OK: {path} (size/count={size})")
+      extents = info.get("mep_service_extents")
+      if isinstance(extents, dict) and extents:
+        parts = [
+            f"{sk}({v.get('count')} segs X={v['min_m'][0]}..{v['max_m'][0]}m Y={v['min_m'][1]}..{v['max_m'][1]}m Z={v['min_m'][2]}..{v['max_m'][2]}m)"
+            for sk, v in list(extents.items())[:6]
+            if isinstance(v, dict) and isinstance(v.get("min_m"), list) and isinstance(v.get("max_m"), list)
+        ]
+        if parts:
+          lines.append(f"    MEP world extents: {'; '.join(parts)}")
     else:
       lines.append(f"  FILE MISSING: {path}")
   defects = report.get("hard_defects") or []
