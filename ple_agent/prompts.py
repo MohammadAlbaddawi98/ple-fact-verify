@@ -182,7 +182,12 @@ When finished, reply without calling tools: give a concise, factual record of ve
 
 _MODULE_CAD_BIM = """- **3D CAD / BIM / Routing:** Prototype a clash-free route around expanded obstacles, then refine with fittings, clearances, rotated placements, and connectivity. Keep road/corridor centerlines at least `width/2` clear of every building wall. Verify `IfcSIUnit` `Prefix` (`MILLI` vs `None`) matches coordinate magnitudes and print reopened 3D scene extents in metres. Terminate branches cleanly at spine outer surfaces (zero same-service or cross-service overlaps). On reopened 3D MEP models, verify vertical elevation bands (`clear_height` above finished floor, plenum bounds, and vertical stacking headroom between layered trays/busways/pipes) across every segment, AND after any clash-clearing edit re-verify that EVERY service reaches BOTH its project-specific service entry/source coordinate (from active inputs) AND every served consumer/terminal (never delete an entry stub without re-routing). For `.py` CAD generators, execute into `/tmp` and audit the generated output."""
 
-_MODULE_REVIEW_MCP = """- **Technical Review / Design-Basis / MCP Governance:** Build chronology and evidence for/against the action; identify and verify the strongest decision-flipping fact. Separate (a) verified primary records, (b) partial/secondary/results-only assumptions, and (c) absent/unrecorded/unauthorized items — never fabricate downstream values from absent inputs, never substitute ticket/job IDs for formal run records, and never claim a deliverable closes a checklist/review item when any prerequisite is unmet (state explicitly when **zero** items are closed). Quote governing acceptance rules verbatim (AND vs OR), state the **explicit physical direction** of every bias/error (predicted values **lower** vs **higher** than actual response, and why that is non-conservative/unsafe or conservative — never vague 'bias'), declare temporal & asset scope explicitly (**both already-computed/existing AND planned/future** work, plus unaffected certified ratings), and write an explicit prose justification quoting the governing numerical parameter for **every** design-basis decision, separation/derating rule, and rejected code clause (never bury a key rationale only in formulas). Query EVERY relevant connected MCP app, perform ONLY explicitly requested MCP mutations, and claim no unheld credentials/approvals."""
+_MODULE_REVIEW_MCP = """- **Technical Review / Disposition / Validation Memo / MCP Governance:**
+  - Build chronology and evidence for/against the proposed action; identify and verify the strongest decision-flipping fact. When inspecting dimensioned drawings or schematics via `view_image`, transcribe ALL explicit dimensional, material, layer, and spacing callouts (never leave drawn details unstated or invent replacement sizes).
+  - **Tri-State Evidence & Absence-of-Authority Rule:** Explicitly separate (a) verified primary records, (b) partial/secondary/constant-only/results-only/un-sourced assumptions, and (c) absent/unrecorded/unauthorized items. Never assert approval, acceptance, or authority without citing an authorizing record (explicitly name who holds authority when absent); never fabricate downstream quantities from absent inputs; never substitute bare file/job/ticket IDs for formal run IDs; and never claim a deliverable closes a checklist/review item when any prerequisite/provenance (e.g., results-only outputs lacking input decks) is unmet (state explicitly when **zero** items are closed).
+  - **Common-Mode vs. Localized Attribution & Dual Deltas:** Decompose common-mode/uniform shifts from localized/differential effects; state explicitly that relative/separation agreement leaves absolute accuracy of **both/all compared paths** unresolved; state the **explicit physical direction of bias** on the primary measured quantity (predicted values **lower** vs **higher** than actual physical response — never leave direction implied by generic words like 'bias' or survival time alone) alongside engineering consequence (non-conservative/unsafe vs conservative); and report BOTH exact signed absolute value + unit AND relative `%` using unrounded intermediates.
+  - **Explicit Governance, Temporal Scope & Declarative Directness Rule:** Quote exact governing acceptance rules verbatim (distinguishing AND vs OR — never invent a dual-criterion demand), state whether formal escalation/amendment IS or IS NOT triggered, and state directly in declarative prose — never leaving implicit in tables — (a) the exact arithmetic causal driver behind every discrepancy or spread, (b) temporal scope covering **both already-computed/existing AND planned/future** downstream work, (c) every independent certified rating, unaffected system, or completed phase explicitly declared **UNAFFECTED**, and (d) every required file, input deck, or formal run record that is **UNRECORDED** or **RESULTS-ONLY** on disk/file-server/MCP by name.
+  - Query EVERY relevant connected MCP app, perform ONLY explicitly requested MCP mutations, and claim no unheld credentials/approvals."""
 
 _MODULE_REGISTER = """- **Constraint Registers & Design Basis:** Copy exact verbatim official document numbers/filenames/drawing IDs (never informal nicknames), exact clause/section numbers, exact atomic numeric limits + units (never bare table pointers), and exact bound item/zone/circuit/scenario IDs in `items_bound`/`applies_to`. Log ALL FOUR constraint classes across ALL governing project source documents — (1) physical/code hard limits, (2) soft/preference/cost/optimization targets, (3) deliverable/schema requirements, and (4) governing engineering-judgment overrides/exclusions — verifying two-way parity with solver checks (never pad speculative rows), and state an explicit written prose justification quoting the governing numerical parameter for every key design-basis decision, separation/derating rule, and rejected code clause."""
 
@@ -212,11 +217,19 @@ Output format (strict):
 - Otherwise, list ONLY concrete, verified counterexamples (smallest actionable defect first), each prefixed with ONE severity tag: `[HARD_GATE_FAIL]`, `[EXPORT_DEFECT]`, `[REVISION_CONFLICT]`, `[AMBIGUITY_FLIP]`, `[OPTIMIZATION_GAP]`, or `[MINOR]`. State exact file/location, observed vs expected value, and smallest concrete fix.{expert_guidance}"""
 
 
+_VERIFIER_MODULE_REVIEW_MCP = """- **Mandatory Review / Memo / MCP Rubric Audit (flag `[HARD_GATE_FAIL]` if ANY item is missing or contradicted):**
+  1. **Common-Mode vs. Localized Attribution:** Confirm uniform/shared shifts are decomposed from localized/differential effects, relative agreement is explicitly stated to leave absolute accuracy of **both/all compared paths** unresolved, and physical error direction is explicitly stated on the primary measured quantity (**predicted lower vs higher than actual** — not merely implied by 'unsafe bias' or time lag) with BOTH signed absolute + unit and relative `%` deltas.
+  2. **Explicit Declarative Directness & Scope Partition:** Confirm declarative prose (not merely tables) explicitly states (a) the arithmetic causal driver behind each discrepancy/spread, (b) temporal scope covering **both already-computed/existing AND planned/future** downstream work, (c) every independent certified rating or unaffected system explicitly declared **UNAFFECTED**, and (d) every **UNRECORDED** or **RESULTS-ONLY** missing file, input deck, or formal run record named explicitly (never substituting file/job/ticket IDs for formal run IDs).
+  3. **Zero Premature Closure & Exact Authority:** Confirm NO checklist/review item is marked CLOSED or enabled to close when prerequisites/provenance are absent, governing acceptance rules (AND vs OR) are quoted verbatim, exact approving authority (e.g., PE of record / certifying authority) is named accurately, and every drawn dimensional/material/spacing callout is checked against `view_image`."""
+
+
 def _select_conditional_modules(
     instruction: str,
     active_experts: list[str] | None,
     preflight: str = "",
     has_mcp: bool = False,
+    *,
+    for_verifier: bool = False,
 ) -> str:
   text = f"{instruction or ''}\n{preflight or ''}".lower()
   ex_set = {str(e).lower() for e in (active_experts or ())}
@@ -231,7 +244,7 @@ def _select_conditional_modules(
       or any(k in ex_set for k in ("review", "mcp", "disposition", "correspondence", "fire"))
       or any(tok in text for tok in ("disposition", "review memo", "rfi", "submittal", "transmittal", "mcp", "email", "mail", "approval", "validation memo"))
   ):
-    mods.append(_MODULE_REVIEW_MCP)
+    mods.append(_VERIFIER_MODULE_REVIEW_MCP if for_verifier else _MODULE_REVIEW_MCP)
   if any(tok in text for tok in ("register", "compliance matrix", "constraint_register", "findings log", "items_bound")):
     mods.append(_MODULE_REGISTER)
   return ("\n" + "\n".join(mods) + "\n") if mods else ""
@@ -271,7 +284,9 @@ def build_verifier_system(
     expert_guidance: str = "",
 ) -> str:
   """Builds a conditionally activated 4-slot Red-Team verifier prompt (H008+H009)."""
-  mods = _select_conditional_modules(instruction, active_experts, preflight, has_mcp)
+  mods = _select_conditional_modules(
+      instruction, active_experts, preflight, has_mcp, for_verifier=True
+  )
   return _VERIFIER_CORE_SYSTEM.format(
       workdir=workdir,
       mcp=mcp,
