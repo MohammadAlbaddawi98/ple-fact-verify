@@ -5314,3 +5314,184 @@ def build_cleanup_command(scratch_dir: str) -> str:
   if not scratch_dir.startswith("/tmp/.ple_scratch_"):
     return "true"
   return f"rm -rf {shlex.quote(scratch_dir)}"
+
+
+_HYDRATE_XLSX_CACHE_PY = r"""
+import base64, json, os, shutil, subprocess, sys, tempfile, zipfile
+
+payload = json.loads(base64.b64decode(sys.argv[1]).decode("utf-8"))
+targets = payload.get("targets") or []
+scratch_dir = payload.get("scratch_dir") or "/tmp"
+
+XLSX_ERRORS = frozenset({"#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!", "#NULL!"})
+
+lo_bin = shutil.which("libreoffice") or shutil.which("soffice")
+if not lo_bin:
+    print(json.dumps({"ok": False, "reason": "no_libreoffice", "hydrated": [], "skipped": targets}))
+    raise SystemExit(0)
+
+try:
+    import openpyxl
+except ImportError:
+    print(json.dumps({"ok": False, "reason": "no_openpyxl", "hydrated": [], "skipped": targets}))
+    raise SystemExit(0)
+
+def _inspect_xlsx(path):
+    wb_f = openpyxl.load_workbook(path, data_only=False, read_only=True)
+    wb_v = openpyxl.load_workbook(path, data_only=True, read_only=True)
+    try:
+        sheets = list(wb_f.sheetnames)
+        formulas = 0
+        populated = 0
+        stale = 0
+        errors = 0
+        for sn in sheets:
+            ws_f = wb_f[sn]
+            ws_v = wb_v[sn]
+            for rf, rv in zip(ws_f.iter_rows(values_only=True), ws_v.iter_rows(values_only=True)):
+                for vf, vv in zip(rf, rv):
+                    ftxt = vf if (isinstance(vf, str) and vf.startswith("=")) else None
+                    if ftxt is not None:
+                        formulas += 1
+                        if vv is None:
+                            if '""' not in ftxt:
+                                stale += 1
+                        else:
+                            populated += 1
+                    if isinstance(vv, str) and vv.strip() in XLSX_ERRORS:
+                        errors += 1
+        return {
+            "sheets": sheets,
+            "formulas": formulas,
+            "populated": populated,
+            "stale": stale,
+            "errors": errors,
+        }
+    finally:
+        wb_f.close()
+        wb_v.close()
+
+def _recalc_one(src_xlsx, work_root):
+    before = _inspect_xlsx(src_xlsx)
+    if before["formulas"] == 0 or before["stale"] == 0:
+        return None, "not_stale"
+    sub_dir = tempfile.mkdtemp(prefix="hx_", dir=work_root)
+    prof_dir = os.path.join(sub_dir, "lo_profile")
+    out_dir = os.path.join(sub_dir, "out")
+    os.makedirs(prof_dir, exist_ok=True)
+    os.makedirs(out_dir, exist_ok=True)
+    in_copy = os.path.join(sub_dir, os.path.basename(src_xlsx))
+    shutil.copy2(src_xlsx, in_copy)
+    cmd = [
+        lo_bin,
+        f"-env:UserInstallation=file://{prof_dir}",
+        "--headless",
+        "--norestore",
+        "--nodefault",
+        "--nofirststartwizard",
+        "--convert-to",
+        "xlsx",
+        "--outdir",
+        out_dir,
+        in_copy,
+    ]
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+    out_xlsx = os.path.join(out_dir, os.path.basename(in_copy))
+    if r.returncode != 0 or not os.path.isfile(out_xlsx):
+        return None, f"lo_failed_rc_{r.returncode}"
+    after = _inspect_xlsx(out_xlsx)
+    if after["sheets"] != before["sheets"]:
+        return None, "sheet_mismatch"
+    if after["formulas"] < before["formulas"]:
+        return None, "formula_loss"
+    if after["errors"] > before["errors"]:
+        return None, f"new_errors_{before['errors']}_to_{after['errors']}"
+    if after["populated"] <= before["populated"] or after["stale"] >= before["stale"]:
+        return None, "no_cache_improvement"
+    return out_xlsx, {"before": before, "after": after}
+
+hydrated = []
+skipped = []
+os.makedirs(scratch_dir, exist_ok=True)
+work_root = tempfile.mkdtemp(prefix="hydrate_", dir=scratch_dir)
+try:
+    standalone = []
+    by_zip = {}
+    for t in targets[:8]:
+        ts = str(t or "").strip()
+        if not ts:
+            continue
+        if "::" in ts:
+            zp, member = ts.split("::", 1)
+            by_zip.setdefault(zp, []).append(member)
+        else:
+            standalone.append(ts)
+
+    for xp in standalone:
+        if not os.path.isfile(xp) or os.path.islink(xp):
+            skipped.append({"target": xp, "reason": "missing_or_symlink"})
+            continue
+        try:
+            out_xlsx, info = _recalc_one(xp, work_root)
+            if out_xlsx is None:
+                skipped.append({"target": xp, "reason": info})
+                continue
+            tmp_dst = xp + ".ple_hyd_tmp"
+            shutil.copy2(out_xlsx, tmp_dst)
+            os.replace(tmp_dst, xp)
+            hydrated.append({"target": xp, **info})
+        except Exception as exc:
+            skipped.append({"target": xp, "reason": str(exc)[:140]})
+
+    for zp, members in by_zip.items():
+        if not os.path.isfile(zp) or os.path.islink(zp) or not zipfile.is_zipfile(zp):
+            skipped.append({"target": zp, "reason": "invalid_zip"})
+            continue
+        replacements = {}
+        try:
+            with zipfile.ZipFile(zp, "r") as zf:
+                names = set(zf.namelist())
+                for m in members:
+                    if m not in names:
+                        skipped.append({"target": f"{zp}::{m}", "reason": "missing_member"})
+                        continue
+                    ext_dir = tempfile.mkdtemp(prefix="zm_", dir=work_root)
+                    ext_path = os.path.join(ext_dir, os.path.basename(m) or "book.xlsx")
+                    with open(ext_path, "wb") as out_fh:
+                        out_fh.write(zf.read(m))
+                    out_xlsx, info = _recalc_one(ext_path, work_root)
+                    if out_xlsx is None:
+                        skipped.append({"target": f"{zp}::{m}", "reason": info})
+                    else:
+                        with open(out_xlsx, "rb") as rf:
+                            replacements[m] = (rf.read(), info)
+            if replacements:
+                tmp_zip = zp + ".ple_hyd_tmp"
+                with zipfile.ZipFile(zp, "r") as zin, zipfile.ZipFile(
+                    tmp_zip, "w", compression=zipfile.ZIP_DEFLATED
+                ) as zout:
+                    for zi in zin.infolist():
+                        if zi.filename in replacements:
+                            zout.writestr(zi.filename, replacements[zi.filename][0])
+                        else:
+                            zout.writestr(zi, zin.read(zi.filename))
+                os.replace(tmp_zip, zp)
+                for m, (_b, info) in replacements.items():
+                    hydrated.append({"target": f"{zp}::{m}", **info})
+        except Exception as exc:
+            skipped.append({"target": zp, "reason": str(exc)[:140]})
+finally:
+    shutil.rmtree(work_root, ignore_errors=True)
+
+print(json.dumps({"ok": bool(hydrated), "hydrated": hydrated, "skipped": skipped}))
+"""
+
+
+def build_hydrate_xlsx_cache_command(
+    targets: list[str], scratch_dir: str = "/tmp"
+) -> str:
+  """Returns a safe zero-LLM command to hydrate STALE_XLSX_CACHE workbooks via LibreOffice."""
+  return _python_exec_cmd(
+      _HYDRATE_XLSX_CACHE_PY,
+      payload_obj={"targets": list(targets[:8]), "scratch_dir": scratch_dir},
+  )

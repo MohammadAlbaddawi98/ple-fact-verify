@@ -48,6 +48,8 @@ _WARM_CACHE_ACTIONABLE_WARNINGS = frozenset({
     "STUB_BASIS_WARNING",
     "NARRATIVE_JSON_ONLY_WARNING",
     "REGISTER_EMPTY_SHEET_WARNING",
+    "REGISTER_LOW_COVERAGE_WARNING",
+    "REGISTER_UNCITED_SOURCES_WARNING",
     "GOVERNING_CASE_INCONSISTENCY_WARNING",
     "DESIGN_CHECK_VIOLATION_WARNING",
 })
@@ -677,12 +679,57 @@ class WorkflowRunner:
         await self.session.log(f"graceful post-work recovery: {api_interrupted_note}")
 
     final_audit, _ = await self.tools.run_audit()
+    if await self._auto_hydrate_stale_xlsx_caches(final_audit):
+      final_audit, _ = await self.tools.run_audit(discover=False)
     out_summary = await self._apply_factual_delivery_guard(
         summary or self.session.final_message, final_audit
     )
     if api_interrupted_note:
       out_summary = f"{out_summary}\n\nNote: {api_interrupted_note}".strip()
     return out_summary
+
+  async def _auto_hydrate_stale_xlsx_caches(
+      self, audit_report: dict[str, Any]
+  ) -> bool:
+    """Zero-LLM final safeguard: hydrates 100%-stale XLSX formula caches via LibreOffice."""
+    stale_targets = [
+        str(d.get("path") or "")
+        for d in (audit_report.get("hard_defects") or [])
+        if isinstance(d, dict)
+        and str(d.get("code") or "") == "STALE_XLSX_CACHE"
+        and str(d.get("path") or "")
+    ]
+    if not stale_targets or not self._has_time_for(25.0):
+      return False
+    from ple_agent import audit as _audit_mod  # pylint: disable=import-outside-toplevel
+
+    cmd = _audit_mod.build_hydrate_xlsx_cache_command(
+        stale_targets, scratch_dir=self.state.scratch_dir
+    )
+    try:
+      res = await self.session.exec(cmd, timeout_sec=75)
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+      await self.session.log(f"auto-hydrate XLSX skipped (exec error): {str(exc)[:160]}")
+      return False
+    out_s = str(res.get("stdout") or "").strip()
+    hydrated: list[Any] = []
+    for ln in reversed(out_s.splitlines()):
+      ln = ln.strip()
+      if ln.startswith("{") and ln.endswith("}"):
+        try:
+          parsed = json.loads(ln)
+          hydrated = list(parsed.get("hydrated") or [])
+          break
+        except ValueError:
+          continue
+    if hydrated:
+      self.tools._fresh_audit_cache = None  # pylint: disable=protected-access
+      await self.session.log(
+          f"auto-hydrate XLSX: hydrated {len(hydrated)} workbook(s) via LibreOffice"
+          f" ({', '.join(str(h.get('target', '')) for h in hydrated[:4])})"
+      )
+      return True
+    return False
 
   def _token_budget_exhausted(self, reserve_tokens: int = 0) -> bool:
     used = self.client.total_input_tokens + self.client.total_output_tokens
