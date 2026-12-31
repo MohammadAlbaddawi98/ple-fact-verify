@@ -482,6 +482,19 @@ TEMPLATE_CHOICE_RE = re.compile(
 )
 REGISTER_NAME_RE = re.compile(r"register|schedule|matrix|compliance|findings|constraint", re.I)
 CONSTRAINT_REG_RE = re.compile(r"constraint|compliance|register|findings", re.I)
+FINDINGS_LOG_RE = re.compile(
+    r"\b(?:findings?|defects?|discrepanc(?:y|ies)|markups?|issues?|punchlist)\b",
+    re.I,
+)
+JSON_REGISTER_KEY_RE = re.compile(
+    r"^(?:constraints?|requirements?|compliance|criteria|design_basis|code)[_-]?(?:register|list|table|items|rows|matrix)s?$|^(?:constraints|requirements|register)$",
+    re.I,
+)
+DEMAND_PAIR_RE = re.compile(r"^(?:([a-z0-9_]+?)_)?demand(?:_([a-z0-9]+))?$", re.I)
+CAP_PAIR_RE = re.compile(
+    r"^(?:([a-z0-9_]+?)_)?(?:capacity|allowable|limit)(?:_([a-z0-9]+))?$",
+    re.I,
+)
 SOURCE_DOC_COL_RE = re.compile(r"(?:source|doc(?:ument)?|ref(?:erence)?|drawing|spec)", re.I)
 INFORMAL_DOC_NICKNAME_RE = re.compile(
     r"^(?:ahj|criteria|design\s+criteria|spec|specification|project\s+spec|drawing|drawings|code|codes|memo|plan|plans|report|various|multiple|tbd|n/?a|general|standard)$",
@@ -507,7 +520,7 @@ SCOPE_COL_RE = re.compile(
 )
 GENERIC_SCOPE_WORD_RE = re.compile(r"^[a-z]{2,18}$")
 OPTIONAL_COL_RE = re.compile(
-    r"note|remark|comment|exception|waiver|override|resolution|action|owner|status|flag|warning|misc|other|url|link",
+    r"note|remark|comment|exception|waiver|override|resolution|action|owner|status|flag|warning|misc|other|url|link|duct_?ids?|shared_?with|overhead_?conductor|pole_?height|guy|tray_?ids?|conduit_?ids?|pier_?ids?",
     re.I,
 )
 ITEM_ID_COL_RE = re.compile(
@@ -529,7 +542,7 @@ CALC_COL_RE = re.compile(
 )
 VALUE_COL_RE = re.compile(r"^(?:value|limit|req(?:uirement)?_value|threshold|criterion_value)$", re.I)
 POINTER_VALUE_RE = re.compile(
-    r"^(?:see\s+(?:table|fig(?:ure)?|section|clause|drawing|note|spec|sheet)|per\s+(?:table|spec|code|drawing|note|standard)|table\s+\d+(?:[.-]\d+)*|fig(?:ure)?\s+\d+(?:[.-]\d+)*|various|as\s+shown|tbd)$",
+    r"^(?:(?:see|per)\s+(?:table|fig(?:ure)?|section|clause|drawing|note|spec|sheet|code|standard)(?:\s+[A-Za-z0-9._-]+){0,3}|table\s+\d+(?:[.-]\d+)*|fig(?:ure)?\s+\d+(?:[.-]\d+)*|various|as\s+shown|tbd)$",
     re.I,
 )
 GOV_CASE_KEY_RE = re.compile(
@@ -850,6 +863,8 @@ def audit_xlsx(path, label):
                     if not is_review_sheet and header_map:
                         _row_gov_val = None
                         _row_scen_utils = {}
+                        _row_demands = {}
+                        _row_caps = {}
                         for _ci, _hdr_r in header_map.items():
                             _vf_r = row_f[_ci - 1] if _ci - 1 < len(row_f or ()) else None
                             _vv_r = row_v[_ci - 1] if _ci - 1 < len(row_v or ()) else None
@@ -868,11 +883,29 @@ def audit_xlsx(path, label):
                                 elif MARGIN_KEY_RE.fullmatch(_hl) and isinstance(_ev_r, (int, float)) and not isinstance(_ev_r, bool) and math.isfinite(_ev_r):
                                     if float(_ev_r) < -1e-6:
                                         design_viol_hits.append(f"{name}!R{r_idx} '{_hl}'={_ev_r:.4g}<0")
+                                elif isinstance(_ev_r, (int, float)) and not isinstance(_ev_r, bool) and math.isfinite(_ev_r):
+                                    _md = DEMAND_PAIR_RE.fullmatch(_hl)
+                                    if _md:
+                                        _pk = ((_md.group(1) or "").lower(), (_md.group(2) or "").lower())
+                                        _row_demands[_pk] = (_hl, float(_ev_r))
+                                    else:
+                                        _mc = CAP_PAIR_RE.fullmatch(_hl)
+                                        if _mc:
+                                            _pk = ((_mc.group(1) or "").lower(), (_mc.group(2) or "").lower())
+                                            _row_caps[_pk] = (_hl, float(_ev_r))
                             if GOV_CASE_KEY_RE.fullmatch(_hl) and isinstance(_ev_r, str) and _ev_r.strip():
                                 _row_gov_val = _ev_r.strip()
                             _msu = SCENARIO_UTIL_COL_RE.fullmatch(_hl)
                             if _msu and isinstance(_ev_r, (int, float)) and not isinstance(_ev_r, bool) and math.isfinite(_ev_r) and 0.0 <= float(_ev_r) <= 100.0:
                                 _row_scen_utils[_msu.group(1).upper()] = float(_ev_r)
+                        if len(design_viol_hits) < 8 and _row_demands and _row_caps:
+                            for _pk, (_dh, _dv) in _row_demands.items():
+                                if _pk in _row_caps and len(design_viol_hits) < 8:
+                                    _ch, _cv = _row_caps[_pk]
+                                    if _cv > 0.0 and _dv > _cv * 1.001:
+                                        design_viol_hits.append(
+                                            f"{name}!R{r_idx} '{_dh}'={_dv:.4g}>'{_ch}'={_cv:.4g}"
+                                        )
                         if _row_gov_val and len(_row_scen_utils) >= 2 and len(gov_mismatch_hits) < 6:
                             _gk = _row_gov_val.upper()
                             if _gk in _row_scen_utils:
@@ -941,6 +974,7 @@ def audit_xlsx(path, label):
                 )
             elif (
                 is_constraint_sheet
+                and not FINDINGS_LOG_RE.search(f"{_bn_xlsx} {name}")
                 and len(header_map) >= 3
                 and 0 < data_rows < 15
             ):
@@ -1420,6 +1454,8 @@ def _check_json_design_consistency(obj, label, gov_hits, viol_hits, is_review=Fa
     if isinstance(obj, dict):
         gov_val = None
         gov_key = None
+        _j_demands = {}
+        _j_caps = {}
         for k, v in list(obj.items())[:100]:
             ks = str(k).strip()
             if gov_val is None and GOV_CASE_KEY_RE.fullmatch(ks) and isinstance(v, str) and v.strip():
@@ -1436,6 +1472,22 @@ def _check_json_design_consistency(obj, label, gov_hits, viol_hits, is_review=Fa
                 elif MARGIN_KEY_RE.fullmatch(ks) and isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
                     if float(v) < -1e-6:
                         viol_hits.append(f"{loc}.{ks}={float(v):.4g}<0")
+                elif isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
+                    _md = DEMAND_PAIR_RE.fullmatch(ks)
+                    if _md:
+                        _pk = ((_md.group(1) or "").lower(), (_md.group(2) or "").lower())
+                        _j_demands[_pk] = (ks, float(v))
+                    else:
+                        _mc = CAP_PAIR_RE.fullmatch(ks)
+                        if _mc:
+                            _pk = ((_mc.group(1) or "").lower(), (_mc.group(2) or "").lower())
+                            _j_caps[_pk] = (ks, float(v))
+        if not is_review and len(viol_hits) < 8 and _j_demands and _j_caps:
+            for _pk, (_dk, _dv) in _j_demands.items():
+                if _pk in _j_caps and len(viol_hits) < 8:
+                    _ck, _cv = _j_caps[_pk]
+                    if _cv > 0.0 and _dv > _cv * 1.001:
+                        viol_hits.append(f"{loc}.{_dk}={_dv:.4g}>{_ck}={_cv:.4g}")
         if gov_val and len(gov_hits) < 6:
             scen_maps = []
             for sk in ("scenarios", "cases", "load_cases", "by_scenario", "scenario_checks", "scenario_results", "utilization_by_scenario", "dcr_by_scenario", "checks"):
@@ -1556,6 +1608,93 @@ def audit_json(path, label):
         gov_hits = []
         viol_hits = []
         _bn_json = os.path.basename(str(label).rsplit("::", 1)[-1])
+        # Audit JSON constraint/requirement registers (top-level or nested list) for coverage,
+        # nicknames, pointer values, generic scope, and active source-document citations.
+        def _audit_json_reg_array(reg_name, arr):
+            dict_rows = [r for r in arr if isinstance(r, dict)]
+            n_rows = len(dict_rows)
+            is_flog = bool(FINDINGS_LOG_RE.search(f"{_bn_json} {reg_name}"))
+            if n_rows == 0:
+                add_warning(
+                    label,
+                    "REGISTER_EMPTY_SHEET_WARNING",
+                    f"JSON register '{reg_name}' has 0 populated row(s); populate EVERY governing constraint, code clause, catalog limit, and site/RFI finding with verbatim source document IDs before finalizing.",
+                )
+                return
+            if not is_flog and 0 < n_rows < 15:
+                add_warning(
+                    label,
+                    "REGISTER_LOW_COVERAGE_WARNING",
+                    f"JSON register '{reg_name}' has only {n_rows} populated row(s); verify ALL 4 classes (physical hard limits, soft/cost targets, deliverable rules, and governing judgment overrides/exclusions) used in calculations are traced with verbatim source IDs (do not pad speculative rows).",
+                )
+            j_nick = []
+            j_ptr = []
+            j_srcs = set()
+            j_src_rows = 0
+            j_scopes = {}
+            for ri, row in enumerate(dict_rows[:400], 1):
+                for rk, rv in row.items():
+                    rks = str(rk).strip()
+                    if not rks or OPTIONAL_COL_RE.search(rks) or rv is None:
+                        continue
+                    rvs = ", ".join(str(x).strip() for x in rv if str(x).strip()) if isinstance(rv, list) else str(rv).strip()
+                    if not rvs:
+                        continue
+                    if SOURCE_DOC_COL_RE.search(rks):
+                        j_src_rows += 1
+                        j_srcs.add(rvs.lower())
+                        if len(j_nick) < 6 and INFORMAL_DOC_NICKNAME_RE.fullmatch(rvs):
+                            j_nick.append(f"{reg_name}[{ri}].{rks}='{rvs}'")
+                    if VALUE_COL_RE.fullmatch(rks) and len(j_ptr) < 6 and POINTER_VALUE_RE.fullmatch(rvs):
+                        j_ptr.append(f"{reg_name}[{ri}].{rks}='{rvs}'")
+                    if SCOPE_COL_RE.fullmatch(rks):
+                        j_scopes.setdefault(rks, []).append(rvs)
+            if n_rows >= 3 and j_nick:
+                add_warning(
+                    label,
+                    "REGISTER_NICKNAME_WARNING",
+                    f"JSON register '{reg_name}' uses informal source/document nickname(s) ({', '.join(j_nick[:6])}); replace with verbatim official document numbers/filenames/drawing IDs to protect register precision.",
+                )
+            if n_rows >= 5 and j_src_rows >= 5 and len(j_srcs) <= 2:
+                add_warning(
+                    label,
+                    "REGISTER_SINGLE_SOURCE_WARNING",
+                    f"JSON register '{reg_name}' cites only {len(j_srcs)} distinct source document(s) across {j_src_rows} rows; verify all governing drawings, specs, addenda, RFIs, and code clauses across the project package are enumerated.",
+                )
+            if len(j_ptr) >= 2:
+                add_warning(
+                    label,
+                    "REGISTER_POINTER_VALUE_WARNING",
+                    f"JSON register '{reg_name}' contains pointer/non-numeric value(s) ({', '.join(j_ptr[:6])}); replace table/drawing pointers with explicit atomic numeric limits and units.",
+                )
+            for _shdr, _svals in j_scopes.items():
+                if len(_svals) >= 5:
+                    _gen_vals = [_v for _v in _svals if GENERIC_SCOPE_WORD_RE.fullmatch(_v)]
+                    _has_struct = any(re.search(r"\d|[A-Z]{2,}|[-_]", _v) for _v in _svals)
+                    if not _has_struct and len(_gen_vals) >= 0.80 * len(_svals):
+                        add_warning(
+                            label,
+                            "REGISTER_GENERIC_SCOPE_WARNING",
+                            f"JSON register '{reg_name}' field '{_shdr}' uses generic labels ({', '.join(sorted(set(_gen_vals))[:6])}) on {len(_gen_vals)}/{len(_svals)} rows with no structured item/zone/circuit/scenario IDs; bind each row to exact applicable IDs.",
+                        )
+            try:
+                register_texts.append(json.dumps(dict_rows[:400], ensure_ascii=False)[:200000])
+            except Exception:
+                pass
+
+        if isinstance(parsed, list) and CONSTRAINT_REG_RE.search(_bn_json):
+            if not parsed or all(isinstance(x, dict) for x in parsed[:5]):
+                _audit_json_reg_array(_bn_json, parsed)
+        elif isinstance(parsed, dict):
+            for _jk, _jv in list(parsed.items())[:80]:
+                if isinstance(_jv, list) and JSON_REGISTER_KEY_RE.fullmatch(str(_jk).strip()):
+                    if not _jv or any(isinstance(x, dict) for x in _jv[:5]):
+                        _audit_json_reg_array(str(_jk).strip(), _jv)
+                elif isinstance(_jv, dict):
+                    for _sjk, _sjv in list(_jv.items())[:40]:
+                        if isinstance(_sjv, list) and JSON_REGISTER_KEY_RE.fullmatch(str(_sjk).strip()):
+                            if not _sjv or any(isinstance(x, dict) for x in _sjv[:5]):
+                                _audit_json_reg_array(f"{_jk}.{_sjk}", _sjv)
         _check_json_design_consistency(
             parsed,
             label,
@@ -1612,6 +1751,8 @@ def audit_csv(path, label):
                     data_rows += 1
                     _csv_gov = None
                     _csv_scens = {}
+                    _csv_demands = {}
+                    _csv_caps = {}
                     for c_idx, cell in enumerate(row):
                         cs = str(cell or "").strip()
                         if cs:
@@ -1641,6 +1782,24 @@ def audit_csv(path, label):
                                                 design_viol_hits.append(f"R{r_idx} '{_ch}'={_fv:.4g}<0")
                                         except ValueError:
                                             pass
+                                    else:
+                                        _md = DEMAND_PAIR_RE.fullmatch(_ch)
+                                        if _md:
+                                            try:
+                                                _fv = float(cs)
+                                                if math.isfinite(_fv):
+                                                    _csv_demands[((_md.group(1) or "").lower(), (_md.group(2) or "").lower())] = (_ch, _fv)
+                                            except ValueError:
+                                                pass
+                                        else:
+                                            _mc = CAP_PAIR_RE.fullmatch(_ch)
+                                            if _mc:
+                                                try:
+                                                    _fv = float(cs)
+                                                    if math.isfinite(_fv):
+                                                        _csv_caps[((_mc.group(1) or "").lower(), (_mc.group(2) or "").lower())] = (_ch, _fv)
+                                                except ValueError:
+                                                    pass
                                 if GOV_CASE_KEY_RE.fullmatch(_ch):
                                     _csv_gov = cs
                                 _msu = SCENARIO_UTIL_COL_RE.fullmatch(_ch)
@@ -1662,6 +1821,12 @@ def audit_csv(path, label):
                                     pointer_hits.append(f"R{r_idx}C{c_idx + 1}='{cs}'")
                                 if SCOPE_COL_RE.fullmatch(hdr_c.strip()):
                                     scope_vals_by_col.setdefault(hdr_c.strip(), []).append(cs)
+                    if len(design_viol_hits) < 8 and _csv_demands and _csv_caps:
+                        for _pk, (_dh, _dv) in _csv_demands.items():
+                            if _pk in _csv_caps and len(design_viol_hits) < 8:
+                                _ch, _cv = _csv_caps[_pk]
+                                if _cv > 0.0 and _dv > _cv * 1.001:
+                                    design_viol_hits.append(f"R{r_idx} '{_dh}'={_dv:.4g}>'{_ch}'={_cv:.4g}")
                     if _csv_gov and len(_csv_scens) >= 2 and len(gov_mismatch_hits) < 6:
                         _gk = _csv_gov.upper()
                         if _gk in _csv_scens:
@@ -1698,6 +1863,7 @@ def audit_csv(path, label):
                     )
             if (
                 is_constraint_csv
+                and not FINDINGS_LOG_RE.search(_bn_csv)
                 and len(headers) >= 3
                 and 0 < data_rows < 15
             ):
@@ -2763,6 +2929,7 @@ _emit({"ran": True, "info": info, "defects": defects, "warnings": warnings, "geo
                 for svc_key, grp in by_svc.items():
                     if not grp:
                         continue
+                    horiz_zs = [g[5] for g in grp if (g[8] - g[5]) < 0.45 and max(g[6] - g[3], g[7] - g[4]) >= 0.80]
                     svc_extents[svc_key] = {
                         "count": len(grp),
                         "min_m": [
@@ -2775,6 +2942,7 @@ _emit({"ran": True, "info": info, "defects": defects, "warnings": warnings, "geo
                             round(max(g[7] for g in grp), 3),
                             round(max(g[8] for g in grp), 3),
                         ],
+                        "horiz_z_min_m": round(min(horiz_zs), 3) if horiz_zs else None,
                     }
                 if svc_extents:
                     info["mep_service_extents"] = svc_extents
@@ -3382,7 +3550,7 @@ if register_texts and source_documents:
     _DOC_CODE_RE = re.compile(
         r"^([A-Za-z]{1,6}[-_]\d{2,6}(?:[-_][A-Za-z]?\d{1,6})*|[A-Za-z]{2,5}[-_][A-Za-z]{2,4}(?=[-_]))"
     )
-    _CSI_SPEC_RE = re.compile(r"\b(\d{2})[_\s-](\d{2})[_\s-](\d{2})\b")
+    _CSI_SPEC_RE = re.compile(r"(?<!\d)(\d{2})[_\s-](\d{2})[_\s-](\d{2})(?!\d)")
 
     reg_corpus_raw = "\n".join(register_texts).lower()
     reg_corpus_norm = re.sub(r"[_\-]+", " ", reg_corpus_raw)
@@ -3475,7 +3643,7 @@ if register_texts and source_documents:
 
     if (
         len(active_groups) >= 4
-        and len(cited_groups) < 0.5 * len(active_groups)
+        and len(cited_groups) < 0.60 * len(active_groups)
         and len(uncited_labels) >= 3
     ):
         add_warning(
@@ -4334,6 +4502,11 @@ def audit_ifc_bytes_locally(data: bytes, label: str) -> dict[str, Any]:
         for svc_key, grp in by_svc.items():
           if not grp:
             continue
+          horiz_zs = [
+              g[5]
+              for g in grp
+              if (g[8] - g[5]) < 0.45 and max(g[6] - g[3], g[7] - g[4]) >= 0.80
+          ]
           svc_extents[svc_key] = {
               "count": len(grp),
               "min_m": [
@@ -4346,6 +4519,7 @@ def audit_ifc_bytes_locally(data: bytes, label: str) -> dict[str, Any]:
                   round(max(g[7] for g in grp), 3),
                   round(max(g[8] for g in grp), 3),
               ],
+              "horiz_z_min_m": round(min(horiz_zs), 3) if horiz_zs else None,
           }
         if svc_extents:
           details["mep_service_extents"] = svc_extents
@@ -4585,7 +4759,9 @@ def format_audit_summary(report: dict[str, Any]) -> str:
           extents = det.get("mep_service_extents")
       if isinstance(extents, dict) and extents:
         parts = [
-            f"{sk}({v.get('count')} segs X={v['min_m'][0]}..{v['max_m'][0]}m Y={v['min_m'][1]}..{v['max_m'][1]}m Z={v['min_m'][2]}..{v['max_m'][2]}m)"
+            f"{sk}({v.get('count')} segs X={v['min_m'][0]}..{v['max_m'][0]}m Y={v['min_m'][1]}..{v['max_m'][1]}m Z={v['min_m'][2]}..{v['max_m'][2]}m"
+            + (f" horizZ>={v['horiz_z_min_m']}m" if v.get("horiz_z_min_m") is not None else "")
+            + ")"
             for sk, v in list(extents.items())[:6]
             if isinstance(v, dict) and isinstance(v.get("min_m"), list) and isinstance(v.get("max_m"), list)
         ]
