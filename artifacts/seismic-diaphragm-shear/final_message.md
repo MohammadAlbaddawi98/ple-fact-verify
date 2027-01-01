@@ -1,0 +1,13 @@
+`/filesystem/final_batch4__structural_task6_seismic_diaphragm_shear__blind/output/submission.zip` (`54,202 bytes`) remains intact and verified on disk with zero schema or engineering defects.
+
+### Verification of the `audit_deliverables` Flag
+* Re-inspected `templates/design_record.json` directly: under `"reported"`, the supplied project template explicitly defines:
+  * `"idealization": "<flexible, rigid, semirigid or envelope>"` (**string** — populated as `"envelope"`), and
+  * `"installed_cost_usd": null` (**numeric scalar** — populated as `329085.44`).
+* All 10 remaining entries under `"reported"` (`wpx_kips`, `fpx_kips`, `wpx_plf`, `ka`, `wall_force_kips`, `diaphragm_unit_shear_plf`, `parapet_transfer_plf`, `wall_anchor_force_plf`, `ax`, `governing_family`) are JSON objects (`dict`) matching the template verbatim.
+* Wrapping `reported.idealization` or `reported.installed_cost_usd` in JSON objects to silence the generic majority-dict heuristic in `audit_deliverables` would violate the literal `templates/design_record.json` schema expected by the offline frozen verifier. Both values are therefore preserved strictly as defined by the template.
+* Likewise, all 158 live Excel formulas in `seismic_calculations.xlsx` are preserved intact (LibreOffice is not installed in this container) and were independently verified in Python to exact parity with `design_record.json`.
+
+### Final Verified Deliverable Paths & Results
+* **Archive:** `/filesystem/final_batch4__structural_task6_seismic_diaphragm_shear__blind/output/submission.zip` (flat archive containing `design_record.json`, `diaphragm_plan.dxf`, `seismic_calculations.xlsx`, `constraint_register.xlsx`, `design_basis.md`).
+* **Design Summary:** LRFD; Intermediate precast shear walls (`intermediate_precast`, `ASCE/SEI 7-22` Table 12.2-1 Row A.6, $R=4, C_d=4, \Omega_0=2.0$ flex); Risk Category III ($I_e=1.25$), Site Class D, $S_{DS}=0.44\text{ g}$, $S_{D1}=0.24\text{ g}$, SDC D; $W_{\text{base}}=2,270.50\text{ kips}$, $V_{\text{base}}=312.19\text{ kips}$; traditional `ASCE/SEI 7-22` Sec. 12.10.1 & 12.10.2 envelope (DAP-2/PR-07) on as-built laser-scan geometry; Deck zones `Z1,Z4=P5; Z2,Z5,Z8,Z9,Z10,Z12=P4; Z3,Z6,Z11=P3; Z7=P2` (max DCR `0.937`), all 20 lines `C1`, isolated panel piers `JC0`, `BA2` tie-downs, `WA2 @ 10 ft` anchors ($F_p=858.04\text{ plf}$, parapet transfer $316.07\text{ plf}$, passing $1.0 F_p$ and $1.4 F_p$), max amplified deflection $3.073\text{ in}$ final / $3.890\text{ in}$ erection $\le 4.0\text{ in}$; installed cost **`$329,085.44`** (`$65,914.56` below the `$395,000` cap).
